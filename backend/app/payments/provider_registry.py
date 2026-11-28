@@ -107,6 +107,18 @@ class _TenantBoundSandboxProvider:
                 "Provider not available for organization"
             )
 
+    @property
+    def scenarios(self):
+        """The delegate's fixed scenario pair."""
+
+        return self._delegate.scenarios
+
+    @property
+    def organization_id(self) -> UUID:
+        """The one tenant this binding speaks for."""
+
+        return self._organization_id
+
     def create_payment(
         self,
         command: CreatePaymentCommand,
@@ -201,6 +213,58 @@ class ProviderRegistry:
                     delegate,
                 )
             )
+
+    def ensure_sandbox(
+        self,
+        *,
+        organization_id: UUID,
+        payment_scenario: SandboxScenario,
+        refund_scenario: SandboxScenario,
+    ) -> _TenantBoundSandboxProvider:
+        """Register on first use, then return the binding.
+
+        Resolution now happens per request from a stored
+        provider-account row rather than once from trusted
+        setup, so the caller cannot know whether this process
+        has already built a simulator for this tenant.
+
+        A simulator already built with a **different** scenario
+        pair is refused rather than replaced or reused. Replacing
+        it would discard the simulated provider records a
+        reconciliation needs; reusing it would serve behaviour
+        the operator has changed. Both are worse than saying so.
+        """
+
+        _validate_organization(organization_id)
+        self._require_sandbox_allowed()
+
+        if not isinstance(payment_scenario, SandboxScenario):
+            raise TypeError("Invalid payment scenario")
+
+        if not isinstance(refund_scenario, SandboxScenario):
+            raise TypeError("Invalid refund scenario")
+
+        with self._lock:
+            existing = self._bindings.get(organization_id)
+
+            if existing is None:
+                self.register_sandbox(
+                    organization_id=organization_id,
+                    payment_scenario=payment_scenario,
+                    refund_scenario=refund_scenario,
+                )
+
+                return self._bindings[organization_id]
+
+            if existing.scenarios != (
+                payment_scenario,
+                refund_scenario,
+            ):
+                raise ProviderNotAvailable(
+                    "Provider not available for organization"
+                )
+
+            return existing
 
     def resolve(
         self,

@@ -24,6 +24,29 @@ def test_identity_tables_are_registered():
         "payflow.payment_attempt_idempotency_records",
         "payflow.provider_event_inbox",
         "payflow.webhook_quarantine_audit",
+        "payflow.merchant_api_credentials",
+        "payflow.merchant_api_credential_scopes",
+        "payflow.provider_webhook_endpoints",
+        "payflow.provider_webhook_credentials",
+        "payflow.payment_attempt_transitions",
+        # Login rate-limiter state. Registered here rather than
+        # in EXPECTED_TABLES because it is not identity data: it
+        # holds opaque bucket counters, no tenant or user
+        # reference, and no foreign key.
+        "payflow.login_throttle_attempts",
+        # The payment-domain audit trail. Not identity data: it
+        # records payment and webhook events, and is a separate
+        # table from payflow.audit_events for the reasons in
+        # app/models/payment_audit.py.
+        "payflow.payment_audit_events",
+        # Phase 7G.15. A tenant's activated provider
+        # relationship, holding no secret, and the durable
+        # ownership of one provider payment reference. Both are
+        # payment-domain tables, not identity ones.
+        "payflow.provider_accounts",
+        "payflow.payment_reference_registry",
+        # Phase 7G.16.
+        "payflow.checkout_sessions",
     }
     identity_tables = set(Base.metadata.tables) - non_identity_tables
     assert identity_tables == EXPECTED_TABLES

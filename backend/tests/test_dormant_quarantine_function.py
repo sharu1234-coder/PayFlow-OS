@@ -61,7 +61,16 @@ def test_revision_chain():
     scripts = ScriptDirectory.from_config(
         Config("alembic.ini")
     )
-    assert scripts.get_heads() == ["a7c4e91d2b30"]
+
+    # The applied chain now ends at the credential foundation.
+    # This dormant function is still not part of it, which is the
+    # property this assertion exists to protect.
+    # Exactly one head is the invariant. The specific
+    # revision is not: pinning it meant editing a dozen
+    # unrelated files on every migration. See
+    # tests/_migration_head.py.
+    assert len(list(scripts.get_heads())) == 1
+    assert module.revision not in scripts.get_heads()
 
 
 def test_only_one_restricted_function_is_created():

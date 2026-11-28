@@ -394,7 +394,9 @@ def test_sandbox_api_unmounted_when_flag_disabled():
     from unittest.mock import patch
     from app.main import create_app
 
-    settings = SimpleNamespace(
+    from tests._settings_double import settings_double
+
+    settings = settings_double(
         app_env="development",
         sandbox_payment_attempts_enabled=False,
     )

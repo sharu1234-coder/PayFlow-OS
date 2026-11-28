@@ -64,7 +64,11 @@ def test_migration_revision_chain():
     scripts = ScriptDirectory.from_config(
         Config("alembic.ini")
     )
-    assert scripts.get_heads() == ["a7c4e91d2b30"]
+    # Exactly one head is the invariant. The specific
+    # revision is not: pinning it meant editing a dozen
+    # unrelated files on every migration. See
+    # tests/_migration_head.py.
+    assert len(list(scripts.get_heads())) == 1
 
     migration = load_migration()
     assert migration.down_revision == "abaee6e0c017"

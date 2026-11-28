@@ -19,6 +19,36 @@ class Settings(BaseSettings):
     smtp_from_email: str | None = None
     sandbox_payment_attempts_enabled: bool = False
 
+    # Merchant server-to-server credentials. Disabled by default;
+    # issuing a credential is a privileged tenant operation.
+    merchant_api_credentials_enabled: bool = False
+
+    # Provider-driven and swept transitions have no
+    # authenticated caller yet. Enabling this opens no
+    # route and grants no principal; it only makes the
+    # non-merchant transition paths reachable.
+    payment_transitions_enabled: bool = False
+
+    # Provider credential encryption keys and the webhook
+    # verifier's database URLs are deliberately NOT declared
+    # here. They live on VerifierSettings in
+    # app/core/verifier_config.py, which only the webhook
+    # verifier process loads.
+    #
+    # This is the merchant application's settings class. A field
+    # declared here is read from the environment by the merchant
+    # process; a field absent here is not. So the merchant
+    # application cannot load the provider decryption key, even
+    # in a deployment where the variable is present in the
+    # environment, because there is no field to load it into.
+    #
+    # Moved to VerifierSettings in Phase 7G.6D:
+    #   PROVIDER_CREDENTIAL_ENCRYPTION_KEYS
+    #   PROVIDER_CREDENTIAL_ACTIVE_KEY_ID
+    #   PROVIDER_WEBHOOK_VERIFIER_DATABASE_URL
+    #   PROVIDER_WEBHOOK_INGEST_DATABASE_URL
+    #   PROVIDER_WEBHOOK_INGESTION_ENABLED
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

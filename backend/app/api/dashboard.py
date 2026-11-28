@@ -1,0 +1,1538 @@
+"""The merchant dashboard routes.
+
+Phase 7G.16, items 1, 6 and 8. Session-authenticated, CSRF-
+protected on every mutation, and mounted only when the
+development environment and the sandbox flag are both set.
+
+    GET  /dashboard
+    GET  /dashboard/{organization_id}/payments
+    POST /dashboard/{organization_id}/payments
+    GET  /dashboard/{organization_id}/payments/{order_id}
+    POST /dashboard/{organization_id}/payments/{order_id}/checkouts
+    GET  /dashboard/{organization_id}/checkouts
+    GET  /dashboard/{organization_id}/api-keys
+    POST /dashboard/{organization_id}/api-keys
+    POST /dashboard/{organization_id}/api-keys/{credential_id}/rotate
+    POST /dashboard/{organization_id}/api-keys/{credential_id}/revoke
+    GET  /dashboard/{organization_id}/webhooks
+    GET  /dashboard/{organization_id}/activity
+
+The journey these make, in order
+================================
+
+Sign in, land on Payments, create an order, open it, create a
+checkout link, open the link as the payer, pay, come back and see
+the payment with its full provenance. Then create an API key and
+run the curl line shown beside it to do the same thing from a
+server. That is the whole product, and
+``tests/test_checkout_flow_postgres.py`` walks it end to end
+against real rows and real restricted roles.
+
+CSRF on an HTML form
+====================
+
+The JSON API takes CSRF in the ``X-CSRF-Token`` header, which a
+plain HTML form cannot set. So these forms carry the **same**
+token in a hidden field, verified with the same
+``valid_csrf_token`` against the same session cookie. One
+mechanism, two carriers; no second secret and no second code
+path.
+
+A failed check re-renders the page with a message rather than
+returning a bare 403. A merchant whose tab sat open over lunch
+did nothing wrong, and a 403 page they cannot act on is a support
+call.
+
+Why these are POSTs that render, not POSTs that redirect
+========================================================
+
+Two of them must render: the checkout URL and the API key secret
+appear exactly once, in the response of the request that created
+them, and a redirect would either lose them or put them in a
+``Location`` header and the browser's address bar.
+
+The rest redirect, because a POST that renders leaves a page a
+refresh would re-submit. The two that cannot redirect are
+precisely the two where re-submission is harmless: creating a
+second key or a second link is a deliberate act with a visible
+result, not a silent double charge.
+"""
+
+from __future__ import annotations
+
+import uuid
+from urllib.parse import parse_qsl
+
+from fastapi import (
+    APIRouter,
+    Cookie,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
+from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.api.dependencies import get_db
+from app.api.organizations import require_user
+from app.credentials.api_key_policy import API_GRANTABLE_SCOPES
+from app.core import metrics
+from app.core.config import get_settings
+from app.models import User
+from app.models.identity import MerchantProfile, Organization
+from app.models.payments import PaymentOrder
+from app.payments.contracts import (
+    MAX_MINOR_UNITS,
+    CreatePaymentCommand,
+    Money,
+)
+from app.services.checkout_sessions import (
+    CheckoutAccessDenied,
+    CheckoutNotFound,
+    CheckoutOrderUnavailable,
+    CheckoutRejected,
+    CheckoutServiceError,
+    CheckoutUnavailable,
+    create_checkout_session,
+    database_now,
+    list_checkout_sessions,
+)
+from app.services.merchant_api_credentials import (
+    CredentialServiceError,
+    issue_credential,
+    list_credentials,
+    revoke_credential,
+    rotate_credential,
+)
+from app.services.merchant_overview import (
+    WEBHOOK_ROTATION_PREREQUISITE,
+    OverviewAccessDenied,
+    OverviewUnavailable,
+    list_orders,
+    list_webhook_deliveries,
+    list_webhook_endpoints,
+)
+from app.services.organization_access import (
+    get_accessible_organization,
+    list_accessible_organizations,
+)
+from app.services.payment_audit import (
+    PaymentAuditAccessDenied,
+    list_events,
+)
+from app.services.payment_order_idempotency import (
+    PaymentIdempotencyKeyConflict,
+    PaymentIdempotencyStateUnavailable,
+    create_payment_order_idempotent,
+)
+from app.services.payment_orders import (
+    PaymentOrderAccessDenied,
+    PaymentOrderReferenceConflict,
+)
+from app.services.payment_principals import (
+    MerchantUserPrincipal,
+)
+from app.services.payment_status import (
+    PaymentStatusAccessDenied,
+    PaymentStatusNotFound,
+    PaymentStatusUnavailable,
+    read_payment_order,
+)
+from app.services.session_csrf import (
+    csrf_token_for_session,
+    valid_csrf_token,
+)
+from app.web import dashboard_pages as pages
+from app.web.layout import apply_security_headers
+
+
+router = APIRouter(prefix="/dashboard", include_in_schema=False)
+
+
+MAX_FORM_BYTES = 8192
+
+FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
+
+# The identifier a dashboard-created order gets when the merchant
+# did not supply one. Derived from the order reference so that
+# double-submitting the form replays rather than creating twice.
+_ORDER_KEY_PREFIX = "dash"
+
+
+def _require_enabled() -> None:
+    settings = get_settings()
+
+    if (
+        settings.app_env != "development"
+        or settings.sandbox_payment_attempts_enabled is not True
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
+
+def _html(markup, *, code: int = 200) -> HTMLResponse:
+    response = HTMLResponse(content=str(markup), status_code=code)
+
+    apply_security_headers(response)
+
+    return response
+
+
+def _redirect(path: str) -> RedirectResponse:
+    response = RedirectResponse(
+        url=path,
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+    apply_security_headers(response)
+
+    return response
+
+
+def _base(organization_id: uuid.UUID) -> str:
+    return f"/dashboard/{organization_id}"
+
+
+def _principal(user: User) -> MerchantUserPrincipal:
+    """This browser session, as a principal.
+
+    Every service this module calls takes one. The dashboard is
+    the only surface that produces a `MerchantUserPrincipal`, and
+    it produces it from an authenticated session rather than from
+    anything in the request.
+    """
+
+    return MerchantUserPrincipal(user_id=user.id)
+
+
+async def read_form(request: Request) -> dict[str, list[str]]:
+    """Parse an urlencoded form with the standard library.
+
+    The same reasoning as ``app/api/checkout.py``: FastAPI's
+    ``Form`` needs ``python-multipart``, and these forms are a
+    handful of short text fields. Bounded before decoding, and
+    the field count is capped.
+
+    Async so the body can be awaited while the endpoints stay
+    ``def`` and keep running in the threadpool -- an ``async``
+    endpoint doing blocking database work would stall the loop.
+    """
+
+    declared = request.headers.get("content-length")
+
+    if declared is not None:
+        try:
+            if int(declared) > MAX_FORM_BYTES:
+                return {}
+        except ValueError:
+            return {}
+
+    media_type = (
+        request.headers.get("content-type", "")
+        .split(";")[0]
+        .strip()
+        .lower()
+    )
+
+    if media_type != FORM_CONTENT_TYPE:
+        return {}
+
+    body = await request.body()
+
+    if len(body) > MAX_FORM_BYTES:
+        return {}
+
+    try:
+        pairs = parse_qsl(
+            body.decode("utf-8"),
+            keep_blank_values=True,
+            strict_parsing=False,
+            max_num_fields=32,
+        )
+    except (UnicodeDecodeError, ValueError):
+        return {}
+
+    fields: dict[str, list[str]] = {}
+
+    for name, value in pairs:
+        # Each value bounded individually, so a single enormous
+        # field cannot slip through a modest total.
+        if len(value) > 1024:
+            continue
+
+        fields.setdefault(name, []).append(value)
+
+    return fields
+
+
+def _one(form: dict, name: str, default: str = "") -> str:
+    values = form.get(name) or []
+
+    return values[0].strip() if values else default
+
+
+def _integer(form: dict, name: str, fallback: int) -> int:
+    raw = _one(form, name)
+
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _csrf_ok(session_token: str | None, form: dict) -> bool:
+    if not session_token:
+        return False
+
+    return valid_csrf_token(session_token, _one(form, "csrf_token"))
+
+
+def _organization(
+    db: Session,
+    user: User,
+    organization_id: uuid.UUID,
+):
+    """Resolve the organization, or refuse with a 404.
+
+    Uses the same access query every payment service uses, so a
+    membership revoked a second ago takes effect here, and an
+    organization the actor cannot reach reads exactly like one
+    that does not exist.
+    """
+
+    access = get_accessible_organization(
+        db,
+        user.id,
+        organization_id,
+    )
+
+    if access is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
+    row = db.execute(
+        select(
+            Organization.name,
+            MerchantProfile.business_name,
+        )
+        .join(
+            MerchantProfile,
+            MerchantProfile.organization_id == Organization.id,
+            isouter=True,
+        )
+        .where(Organization.id == organization_id)
+    ).one_or_none()
+
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
+    return row.business_name or row.name
+
+
+# ---------------------------------------------------------------
+# Landing.
+# ---------------------------------------------------------------
+
+
+@router.get("", response_class=HTMLResponse)
+@router.get("/", response_class=HTMLResponse)
+def dashboard_root(
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Go straight to work, or ask which account.
+
+    One organization means one answer, so it redirects rather
+    than asking a question with one possible reply.
+    """
+
+    _require_enabled()
+
+    try:
+        records = list_accessible_organizations(db, user.id)
+
+    finally:
+        db.rollback()
+
+    if len(records) == 1:
+        return _redirect(
+            f"{_base(records[0][0].id)}/payments"
+        )
+
+    return _html(
+        pages.organization_picker_page(
+            organizations=[
+                {
+                    "id": str(organization.id),
+                    "name": organization.name,
+                    "role": (
+                        role.value
+                        if hasattr(role, "value")
+                        else str(role)
+                    ),
+                }
+                for organization, role in records
+            ]
+        )
+    )
+
+
+# ---------------------------------------------------------------
+# Payments.
+# ---------------------------------------------------------------
+
+
+@router.get(
+    "/{organization_id}/payments",
+    response_class=HTMLResponse,
+)
+def payments_view(
+    organization_id: uuid.UUID,
+    status_filter: str = Query(default="", alias="status"),
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """The orders table, with a filter and a create form.
+
+    This handler takes **no** message parameter, deliberately.
+    The first draft accepted `notice` and `notice_tone` from the
+    query string and rendered them, which would have let a
+    crafted dashboard link show a merchant any sentence an
+    attacker chose, on the merchant's own origin, inside their
+    own signed-in session. Escaping does not help with that: the
+    danger is not markup, it is that the message appears to come
+    from us.
+
+    Notices are now only ever passed in Python, by the handler
+    that produced the condition being reported. A value outside
+    `ORDER_STATUSES` is ignored by `list_orders` rather than
+    rejected, so a stale bookmark shows everything.
+    """
+
+    _require_enabled()
+
+    try:
+        name = _organization(db, user, organization_id)
+
+        orders = list_orders(
+            db,
+            actor_user_id=user.id,
+            organization_id=organization_id,
+            status=status_filter or None,
+        )
+
+    except (OverviewAccessDenied, PaymentStatusAccessDenied):
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        ) from None
+
+    except (OverviewUnavailable, SQLAlchemyError):
+        db.rollback()
+
+        metrics.DATABASE_FAILURES.increment(
+            operation="dashboard"
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    finally:
+        db.rollback()
+
+    return _html(
+        pages.payments_page(
+            organization_name=name,
+            base=_base(organization_id),
+            orders=[
+                {
+                    "id": str(order.id),
+                    "reference": (
+                        order.merchant_order_reference
+                    ),
+                    "amount_minor_units": (
+                        order.amount_minor_units
+                    ),
+                    "currency": order.currency,
+                    "derived_status": order.derived_status,
+                    "payment_count": order.payment_count,
+                    "created_at": order.created_at,
+                }
+                for order in orders
+            ],
+            active_filter=status_filter,
+            csrf_token=(
+                csrf_token_for_session(session_token)
+                if session_token
+                else ""
+            ),
+            # No notice on a plain read. A message here could
+            # only have come from the query string, which is
+            # exactly what this handler stopped accepting.
+            notice="",
+            notice_tone="",
+        )
+    )
+
+
+@router.post(
+    "/{organization_id}/payments",
+    response_class=HTMLResponse,
+)
+def create_order_view(
+    organization_id: uuid.UUID,
+    form: dict = Depends(read_form),
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """Create one order from the form, then show the table again.
+
+    The idempotency key is derived from the order reference, so
+    re-submitting the form produces a replay rather than a second
+    order -- which is the right outcome for a merchant who
+    pressed the button twice.
+    """
+
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+
+    if not _csrf_ok(session_token, form):
+        db.rollback()
+
+        return _again(
+            organization_id,
+            name,
+            session_token,
+            "That form had expired. Check the values and submit "
+            "again.",
+        )
+
+    reference = _one(form, "merchant_order_reference")
+    amount = _integer(form, "amount_minor_units", 0)
+    currency = _one(form, "currency").upper()
+
+    try:
+        command_amount = Money(
+            minor_units=amount,
+            currency=currency,
+        )
+
+    except (TypeError, ValueError):
+        db.rollback()
+
+        return _again(
+            organization_id,
+            name,
+            session_token,
+            "Enter a whole number of minor units above zero and "
+            "a three-letter currency code.",
+        )
+
+    if amount > MAX_MINOR_UNITS:
+        db.rollback()
+
+        return _again(
+            organization_id,
+            name,
+            session_token,
+            "That amount is larger than this platform accepts.",
+        )
+
+    # Derived from the tenant and the reference, so pressing
+    # Create twice replays the first order instead of refusing on
+    # the unique constraint -- which is what a merchant who
+    # double-clicked meant.
+    derived = uuid.uuid5(
+        uuid.NAMESPACE_OID,
+        f"{organization_id}:{reference}",
+    )
+
+    try:
+        command = CreatePaymentCommand(
+            organization_id=organization_id,
+            order_reference=reference,
+            amount=command_amount,
+            idempotency_key=(
+                f"{_ORDER_KEY_PREFIX}_{derived.hex}"
+            ),
+        )
+
+    except (TypeError, ValueError):
+        db.rollback()
+
+        return _again(
+            organization_id,
+            name,
+            session_token,
+            "That order reference is not in an accepted shape. "
+            "Use letters, digits and . _ : - only.",
+        )
+
+    try:
+        result = create_payment_order_idempotent(
+            db,
+            actor_user_id=user.id,
+            command=command,
+        )
+
+        db.commit()
+
+    except PaymentOrderReferenceConflict:
+        db.rollback()
+
+        return _again(
+            organization_id,
+            name,
+            session_token,
+            "An order with that reference already exists in this "
+            "account.",
+        )
+
+    except PaymentIdempotencyKeyConflict:
+        db.rollback()
+
+        return _again(
+            organization_id,
+            name,
+            session_token,
+            "An order with that reference already exists with a "
+            "different amount. Use a new reference.",
+        )
+
+    except (
+        PaymentOrderAccessDenied,
+        PaymentIdempotencyStateUnavailable,
+        SQLAlchemyError,
+    ):
+        db.rollback()
+
+        metrics.DATABASE_FAILURES.increment(
+            operation="dashboard"
+        )
+
+        return _again(
+            organization_id,
+            name,
+            session_token,
+            "The order could not be created just now. Nothing "
+            "was saved. Try again.",
+        )
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return _redirect(
+        f"{_base(organization_id)}/payments/{result.order.id}"
+    )
+
+
+def _again(
+    organization_id: uuid.UUID,
+    name: str,
+    session_token: str | None,
+    message: str,
+) -> HTMLResponse:
+    """Re-render the payments page carrying a message.
+
+    Deliberately renders an empty table rather than re-reading
+    the orders: the session has just been rolled back, the
+    message is what the merchant needs, and a second query on an
+    error path is a second thing that can fail.
+    """
+
+    return _html(
+        pages.payments_page(
+            organization_name=name,
+            base=_base(organization_id),
+            orders=[],
+            active_filter="",
+            csrf_token=(
+                csrf_token_for_session(session_token)
+                if session_token
+                else ""
+            ),
+            notice=message,
+            notice_tone="refused",
+        ),
+        code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+    )
+
+
+@router.get(
+    "/{organization_id}/payments/{order_id}",
+    response_class=HTMLResponse,
+)
+def order_view(
+    organization_id: uuid.UUID,
+    order_id: uuid.UUID,
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """One order: its facts, its payments, their full history."""
+
+    _require_enabled()
+
+    try:
+        name = _organization(db, user, organization_id)
+
+        view = read_payment_order(
+            db,
+            actor_user_id=user.id,
+            organization_id=organization_id,
+            order_id=order_id,
+        )
+
+        sessions = list_checkout_sessions(
+            db,
+            principal=_principal(user),
+            organization_id=organization_id,
+            order_id=order_id,
+        )
+
+    except (
+        PaymentStatusAccessDenied,
+        PaymentStatusNotFound,
+        CheckoutAccessDenied,
+        CheckoutNotFound,
+    ):
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        ) from None
+
+    except (
+        PaymentStatusUnavailable,
+        CheckoutUnavailable,
+        SQLAlchemyError,
+    ):
+        db.rollback()
+
+        metrics.DATABASE_FAILURES.increment(
+            operation="dashboard"
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    finally:
+        db.rollback()
+
+    return _html(
+        pages.order_page(
+            organization_name=name,
+            base=_base(organization_id),
+            order={
+                "id": str(view.order_id),
+                "reference": view.merchant_order_reference,
+                "amount_minor_units": view.amount.minor_units,
+                "currency": view.amount.currency,
+                "status": view.status,
+                "derived_status": view.derived_state.value,
+                "created_at": view.created_at,
+            },
+            payments=[
+                {
+                    "attempt_number": attempt.attempt_number,
+                    "status": attempt.state.value,
+                    "provider_payment_id": (
+                        attempt.provider_payment_id
+                    ),
+                    "created_at": attempt.created_at,
+                    "transitions": [
+                        {
+                            "from_status": (
+                                item.from_state.value
+                            ),
+                            "to_status": item.to_state.value,
+                            "trigger": item.trigger,
+                            "reason": item.reason,
+                            "occurred_at": item.occurred_at,
+                        }
+                        for item in attempt.transitions
+                    ],
+                }
+                for attempt in view.attempts
+            ],
+            sessions=[
+                {
+                    "status": item.status,
+                    "expired": item.expired,
+                    "created_at": item.created_at,
+                    "expires_at": item.expires_at,
+                    "created_via": item.created_via,
+                }
+                for item in sessions
+            ],
+            csrf_token=(
+                csrf_token_for_session(session_token)
+                if session_token
+                else ""
+            ),
+        )
+    )
+
+
+@router.post(
+    "/{organization_id}/payments/{order_id}/checkouts",
+    response_class=HTMLResponse,
+)
+def create_checkout_view(
+    organization_id: uuid.UUID,
+    order_id: uuid.UUID,
+    request: Request,
+    form: dict = Depends(read_form),
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """Mint a checkout link and show it once.
+
+    Renders rather than redirects: the URL contains the session
+    token and is the only copy that will exist, so it must not go
+    into a ``Location`` header or the address bar.
+    """
+
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+
+    if not _csrf_ok(session_token, form):
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="CSRF validation failed",
+        )
+
+    lifetime = _integer(form, "lifetime_minutes", 30)
+    return_url = _one(form, "return_url") or None
+
+    # Read before creating, so the confirmation page can name the
+    # order the way the merchant named it. Tenant-scoped, and a
+    # miss falls through to the service's own refusal rather than
+    # being reported differently here.
+    reference = db.scalar(
+        select(PaymentOrder.merchant_order_reference).where(
+            PaymentOrder.organization_id == organization_id,
+            PaymentOrder.id == order_id,
+        )
+    )
+
+    try:
+        issued = create_checkout_session(
+            db,
+            principal=_principal(user),
+            organization_id=organization_id,
+            order_id=order_id,
+            lifetime_minutes=lifetime,
+            return_url=return_url,
+        )
+
+        url = (
+            str(request.base_url).rstrip("/")
+            + f"/checkout/{issued.token}"
+        )
+
+        db.commit()
+
+    except (CheckoutAccessDenied, CheckoutNotFound):
+        db.rollback()
+
+        metrics.CHECKOUT_SESSIONS.increment(
+            path="dashboard",
+            outcome="denied",
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        ) from None
+
+    except (CheckoutOrderUnavailable, CheckoutRejected) as error:
+        db.rollback()
+
+        metrics.CHECKOUT_SESSIONS.increment(
+            path="dashboard",
+            outcome=(
+                "order_unavailable"
+                if isinstance(error, CheckoutOrderUnavailable)
+                else "rejected"
+            ),
+        )
+
+        # The merchant's own input was refused, so name the
+        # reason: these messages are written for this reader.
+        return _html(
+            pages.payments_page(
+                organization_name=name,
+                base=_base(organization_id),
+                orders=[],
+                active_filter="",
+                csrf_token=(
+                    csrf_token_for_session(session_token)
+                    if session_token
+                    else ""
+                ),
+                notice=str(error),
+                notice_tone="refused",
+            ),
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except (
+        CheckoutUnavailable,
+        CheckoutServiceError,
+        SQLAlchemyError,
+    ):
+        db.rollback()
+
+        metrics.CHECKOUT_SESSIONS.increment(
+            path="dashboard",
+            outcome="error",
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    metrics.CHECKOUT_SESSIONS.increment(
+        path="dashboard",
+        outcome="created",
+    )
+
+    return _html(
+        pages.checkout_created_page(
+            organization_name=name,
+            base=_base(organization_id),
+            order_reference=reference or str(order_id),
+            order_id=str(order_id),
+            checkout_url=url,
+            expires_at=issued.expires_at,
+            superseded=issued.superseded,
+        )
+    )
+
+
+@router.get(
+    "/{organization_id}/checkouts",
+    response_class=HTMLResponse,
+)
+def checkouts_view(
+    organization_id: uuid.UUID,
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    _require_enabled()
+
+    try:
+        name = _organization(db, user, organization_id)
+
+        sessions = list_checkout_sessions(
+            db,
+            principal=_principal(user),
+            organization_id=organization_id,
+        )
+
+    except (CheckoutAccessDenied, CheckoutNotFound):
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        ) from None
+
+    except (CheckoutUnavailable, SQLAlchemyError):
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    finally:
+        db.rollback()
+
+    return _html(
+        pages.checkouts_page(
+            organization_name=name,
+            base=_base(organization_id),
+            sessions=[
+                {
+                    "order_id": str(item.order_id),
+                    "status": item.status,
+                    "expired": item.expired,
+                    "created_at": item.created_at,
+                    "expires_at": item.expires_at,
+                    "created_via": item.created_via,
+                }
+                for item in sessions
+            ],
+        )
+    )
+
+
+# ---------------------------------------------------------------
+# API keys.
+# ---------------------------------------------------------------
+
+
+def _credentials_enabled() -> bool:
+    return (
+        get_settings().merchant_api_credentials_enabled is True
+    )
+
+
+@router.get(
+    "/{organization_id}/api-keys",
+    response_class=HTMLResponse,
+)
+def api_keys_view(
+    organization_id: uuid.UUID,
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """Keys, what each may do, and when each was last used.
+
+    Takes no message parameter, for the reason given on
+    `payments_view`.
+    """
+
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+
+    records = ()
+
+    if _credentials_enabled():
+        try:
+            records = list_credentials(
+                db,
+                actor_user_id=user.id,
+                organization_id=organization_id,
+            )
+
+        except CredentialServiceError:
+            db.rollback()
+
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Not found",
+            ) from None
+
+        except SQLAlchemyError:
+            db.rollback()
+
+            raise HTTPException(
+                status_code=(
+                    status.HTTP_503_SERVICE_UNAVAILABLE
+                ),
+                detail=(
+                    "The dashboard is temporarily unavailable"
+                ),
+            ) from None
+
+        finally:
+            db.rollback()
+
+    try:
+        now = database_now(db)
+    except Exception:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+    finally:
+        db.rollback()
+
+    return _html(
+        pages.api_keys_page(
+            organization_name=name,
+            base=_base(organization_id),
+            credentials=[
+                {
+                    "id": str(record.id),
+                    "key_identifier": record.key_identifier,
+                    "label": record.label,
+                    "status": record.status,
+                    "scopes": sorted(record.scopes),
+                    "last_used_at": record.last_used_at,
+                    "usage_count": record.usage_count,
+                    "expires_at": record.expires_at,
+                    "expired": record.expires_at <= now,
+                }
+                for record in records
+            ],
+            grantable_scopes=sorted(API_GRANTABLE_SCOPES),
+            csrf_token=(
+                csrf_token_for_session(session_token)
+                if session_token
+                else ""
+            ),
+            notice=(
+                ""
+                if _credentials_enabled()
+                else (
+                    "API keys are turned off in this build. Set "
+                    "MERCHANT_API_CREDENTIALS_ENABLED to use "
+                    "them."
+                )
+            ),
+        )
+    )
+
+
+def _issue_or_rotate(
+    db: Session,
+    *,
+    user: User,
+    organization_id: uuid.UUID,
+    credential_id: uuid.UUID | None,
+    form: dict,
+):
+    """The shared body of creating and rotating a key."""
+
+    label = _one(form, "label") or None
+    days = _integer(form, "lifetime_days", 90)
+
+    if credential_id is None:
+        scopes = [
+            value
+            for value in (form.get("scopes") or [])
+            if value
+        ]
+
+        return issue_credential(
+            db,
+            actor_user_id=user.id,
+            organization_id=organization_id,
+            requested_scopes=scopes,
+            label=label,
+            lifetime_days=days,
+        )
+
+    return rotate_credential(
+        db,
+        actor_user_id=user.id,
+        organization_id=organization_id,
+        credential_id=credential_id,
+        label=label,
+        lifetime_days=days,
+    )
+
+
+def _key_mutation(
+    db: Session,
+    *,
+    user: User,
+    organization_id: uuid.UUID,
+    credential_id: uuid.UUID | None,
+    form: dict,
+    session_token: str | None,
+    name: str,
+) -> Response:
+    """Issue or rotate, then show the secret once."""
+
+    if not _credentials_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
+    if not _csrf_ok(session_token, form):
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="CSRF validation failed",
+        )
+
+    try:
+        record = _issue_or_rotate(
+            db,
+            user=user,
+            organization_id=organization_id,
+            credential_id=credential_id,
+            form=form,
+        )
+
+        page = pages.issued_key_page(
+            organization_name=name,
+            base=_base(organization_id),
+            key_identifier=record.key_identifier,
+            secret=record.secret,
+            scopes=record.scopes,
+            expires_at=record.expires_at,
+            rotated_from=(
+                str(credential_id)
+                if credential_id is not None
+                else None
+            ),
+        )
+
+        db.commit()
+
+    except CredentialServiceError as error:
+        db.rollback()
+
+        return _html(
+            pages.api_keys_page(
+                organization_name=name,
+                base=_base(organization_id),
+                credentials=[],
+                grantable_scopes=[],
+                csrf_token=(
+                    csrf_token_for_session(session_token)
+                    if session_token
+                    else ""
+                ),
+                notice=str(error),
+                notice_tone="refused",
+            ),
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return _html(page)
+
+
+@router.post(
+    "/{organization_id}/api-keys",
+    response_class=HTMLResponse,
+)
+def create_key_view(
+    organization_id: uuid.UUID,
+    form: dict = Depends(read_form),
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+
+    return _key_mutation(
+        db,
+        user=user,
+        organization_id=organization_id,
+        credential_id=None,
+        form=form,
+        session_token=session_token,
+        name=name,
+    )
+
+
+@router.post(
+    "/{organization_id}/api-keys/{credential_id}/rotate",
+    response_class=HTMLResponse,
+)
+def rotate_key_view(
+    organization_id: uuid.UUID,
+    credential_id: uuid.UUID,
+    form: dict = Depends(read_form),
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+
+    return _key_mutation(
+        db,
+        user=user,
+        organization_id=organization_id,
+        credential_id=credential_id,
+        form=form,
+        session_token=session_token,
+        name=name,
+    )
+
+
+@router.post(
+    "/{organization_id}/api-keys/{credential_id}/revoke",
+    response_class=HTMLResponse,
+)
+def revoke_key_view(
+    organization_id: uuid.UUID,
+    credential_id: uuid.UUID,
+    form: dict = Depends(read_form),
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """Withdraw a key, then return to the list.
+
+    Redirects rather than rendering: there is no secret to show,
+    and a refresh of a rendered revocation would try to revoke
+    again and report a confusing failure.
+    """
+
+    _require_enabled()
+
+    _organization(db, user, organization_id)
+
+    if not _credentials_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
+    if not _csrf_ok(session_token, form):
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="CSRF validation failed",
+        )
+
+    try:
+        revoke_credential(
+            db,
+            actor_user_id=user.id,
+            organization_id=organization_id,
+            credential_id=credential_id,
+        )
+
+        db.commit()
+
+    except CredentialServiceError:
+        db.rollback()
+
+        # Either it is not in this tenant or it was already
+        # revoked. Both leave the list correct, so the merchant
+        # is sent back to it rather than shown an error for an
+        # outcome they wanted anyway.
+        return _redirect(
+            f"{_base(organization_id)}/api-keys"
+        )
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return _redirect(f"{_base(organization_id)}/api-keys")
+
+
+# ---------------------------------------------------------------
+# Webhooks and activity.
+# ---------------------------------------------------------------
+
+
+@router.get(
+    "/{organization_id}/webhooks",
+    response_class=HTMLResponse,
+)
+def webhooks_view(
+    organization_id: uuid.UUID,
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Endpoints and verified deliveries, read-only.
+
+    Rotation is not offered, and the page says why rather than
+    leaving a gap. See
+    ``merchant_overview.WEBHOOK_ROTATION_PREREQUISITE``.
+    """
+
+    _require_enabled()
+
+    try:
+        name = _organization(db, user, organization_id)
+
+        endpoints = list_webhook_endpoints(
+            db,
+            actor_user_id=user.id,
+            organization_id=organization_id,
+        )
+
+        deliveries = list_webhook_deliveries(
+            db,
+            actor_user_id=user.id,
+            organization_id=organization_id,
+        )
+
+    except OverviewAccessDenied:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        ) from None
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    finally:
+        db.rollback()
+
+    return _html(
+        pages.webhooks_page(
+            organization_name=name,
+            base=_base(organization_id),
+            endpoints=[
+                {
+                    "provider_code": row.provider_code,
+                    "provider_account_ref": (
+                        row.provider_account_ref
+                    ),
+                    "status": row.status,
+                    "created_at": row.created_at,
+                }
+                for row in endpoints
+            ],
+            deliveries=[
+                {
+                    "event_type": row.event_type,
+                    "provider_object_id": (
+                        row.provider_object_id
+                    ),
+                    "status": row.status,
+                    "received_at": row.received_at,
+                }
+                for row in deliveries
+            ],
+            rotation_prerequisite=(
+                WEBHOOK_ROTATION_PREREQUISITE
+            ),
+        )
+    )
+
+
+@router.get(
+    "/{organization_id}/activity",
+    response_class=HTMLResponse,
+)
+def activity_view(
+    organization_id: uuid.UUID,
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """The audit trail, including key issuance and revocation."""
+
+    _require_enabled()
+
+    try:
+        name = _organization(db, user, organization_id)
+
+        events = list_events(
+            db,
+            actor_user_id=user.id,
+            organization_id=organization_id,
+            limit=50,
+        )
+
+    except PaymentAuditAccessDenied:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        ) from None
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    finally:
+        db.rollback()
+
+    return _html(
+        pages.activity_page(
+            organization_name=name,
+            base=_base(organization_id),
+            events=[
+                {
+                    "occurred_at": row.occurred_at,
+                    "event_type": row.event_type,
+                    "actor_type": row.actor_type,
+                    "outcome": row.outcome,
+                }
+                for row in events
+            ],
+        )
+    )

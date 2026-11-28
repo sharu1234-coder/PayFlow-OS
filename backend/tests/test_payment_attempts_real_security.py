@@ -662,7 +662,9 @@ def test_get_method_does_not_create_attempt(security_client):
 
 def test_sandbox_router_respects_environment_and_flag():
     from unittest.mock import patch
+
     from app.main import create_app
+    from tests._settings_double import settings_double
 
     sandbox_path = (
         "/api/v1/organizations/{organization_id}"
@@ -671,7 +673,7 @@ def test_sandbox_router_respects_environment_and_flag():
 
     for environment in ("development", "staging", "production"):
         for enabled in (False, True):
-            settings = SimpleNamespace(
+            settings = settings_double(
                 app_env=environment,
                 sandbox_payment_attempts_enabled=enabled,
             )

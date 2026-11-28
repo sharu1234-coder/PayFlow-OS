@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -10,17 +11,17 @@ from app.api.dependencies import get_db
 from app.core.database import engine
 from app.core.security import hash_password
 from app.main import app
-from app.models import AuditEvent, User
+from app.models import User
+from app.models.login_throttle import SOURCE_SCOPE
 from app.services.login_source_throttle import (
     ClientAddressUnavailable,
     LoginSourceRateLimited,
-    SOURCE_ACTION,
     SOURCE_ATTEMPT_LIMIT,
-    SOURCE_TYPE,
     enforce_login_source_limit,
     normalize_client_address,
     source_fingerprint,
 )
+from app.services.login_throttle_store import TABLE as THROTTLE
 
 
 PASSWORD = "PayFlow-Source-Test-Password-2026!"
@@ -90,13 +91,26 @@ def source_attempt_count(
     environment="development",
     recent_only=False,
 ):
+    """Count this source's recorded attempts.
+
+    Since Phase 7G.10 the limiter's counter lives in
+    payflow.login_throttle_attempts, not in payflow.audit_events,
+    which payflow_runtime deliberately cannot read. The forensic
+    audit event is still written alongside; it is verified with
+    the migrator identity in
+    tests/test_login_throttle_privileges_postgres.py.
+
+    `func.count()` names no column on purpose: the runtime role
+    holds no privilege on `id`.
+    """
+
     with new_session(connection) as db:
         statement = (
-            select(func.count(AuditEvent.id))
+            select(func.count())
+            .select_from(THROTTLE)
             .where(
-                AuditEvent.action == SOURCE_ACTION,
-                AuditEvent.subject_type == SOURCE_TYPE,
-                AuditEvent.subject_id
+                THROTTLE.c.scope == SOURCE_SCOPE,
+                THROTTLE.c.fingerprint
                 == source_fingerprint(
                     host,
                     environment=environment,
@@ -106,7 +120,7 @@ def source_attempt_count(
 
         if recent_only:
             statement = statement.where(
-                AuditEvent.created_at >= (
+                THROTTLE.c.occurred_at >= (
                     datetime.now(timezone.utc)
                     - timedelta(minutes=10)
                 )
@@ -165,7 +179,17 @@ def test_successful_login_records_source_attempt(sandbox):
     assert source_attempt_count(connection) == 1
 
 
-def test_failed_login_source_audit_excludes_raw_identity(sandbox):
+def test_source_counter_row_excludes_raw_identity(sandbox):
+    """The stored source key is an opaque digest.
+
+    This used to assert on the audit row. The limiter's counter
+    now lives in its own table, so the privacy property is
+    asserted where the data actually is. The equivalent check on
+    the audit event is in
+    tests/test_login_throttle_privileges_postgres.py, which has
+    the privilege to read it.
+    """
+
     client, connection = sandbox
     email = make_user(connection)
 
@@ -177,20 +201,24 @@ def test_failed_login_source_audit_excludes_raw_identity(sandbox):
     )
 
     with new_session(connection) as db:
-        record = db.scalar(
-            select(AuditEvent).where(
-                AuditEvent.action == SOURCE_ACTION,
-                AuditEvent.subject_id == fingerprint,
+        rows = db.execute(
+            select(THROTTLE.c.scope, THROTTLE.c.fingerprint)
+            .where(
+                THROTTLE.c.scope == SOURCE_SCOPE,
+                THROTTLE.c.fingerprint == fingerprint,
             )
-        )
+        ).all()
 
-        assert record is not None
-        assert len(record.subject_id) == 32
-        assert record.actor_user_id is None
-        assert record.organization_id is None
-        assert email not in str(record.payload)
-        assert WRONG not in str(record.payload)
-        assert "testclient" not in str(record.payload)
+        assert len(rows) == 1
+
+        scope, stored = rows[0]
+
+        assert scope == SOURCE_SCOPE
+        assert len(stored) == 32
+        assert re.fullmatch(r"[0-9a-f]{32}", stored)
+        assert "testclient" not in stored
+        assert email not in stored
+        assert WRONG not in stored
 
 
 def test_many_accounts_share_one_source_limit(sandbox):
@@ -250,40 +278,11 @@ def test_spoofed_forwarded_headers_do_not_change_bucket(sandbox):
     assert source_attempt_count(connection) == 2
 
 
-def test_old_source_records_do_not_trigger_lockout(sandbox):
-    client, connection = sandbox
-    email = make_user(connection)
-
-    old_time = (
-        datetime.now(timezone.utc)
-        - timedelta(minutes=30)
-    )
-
-    fingerprint = source_fingerprint(
-        "testclient",
-        environment="development",
-    )
-
-    with new_session(connection) as db:
-        with db.begin():
-            for _ in range(SOURCE_ATTEMPT_LIMIT):
-                db.add(
-                    AuditEvent(
-                        organization_id=None,
-                        actor_user_id=None,
-                        action=SOURCE_ACTION,
-                        subject_type=SOURCE_TYPE,
-                        subject_id=fingerprint,
-                        payload={"event": "login_attempt"},
-                        created_at=old_time,
-                    )
-                )
-
-    assert login(client, email).status_code == 401
-    assert source_attempt_count(
-        connection,
-        recent_only=True,
-    ) == 1
+# The sliding-window boundary test for the source limiter moved
+# to tests/test_login_throttle_privileges_postgres.py, for the
+# same reason as the per-identifier one: seeding a backdated
+# attempt needs `occurred_at`, which payflow_runtime
+# deliberately cannot write.
 
 
 def test_independent_source_addresses_have_separate_buckets(

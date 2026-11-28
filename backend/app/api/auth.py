@@ -4,7 +4,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from app.services.verification_resend import prepare_verification_resend
 from app.services.session_auth import (
     SESSION_LIFETIME_SECONDS,
@@ -24,7 +24,9 @@ from app.services.login_source_throttle import (
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_db
+from app.core import metrics
 from app.core.config import get_settings
+from app.core.observability import log_event
 from app.core.security import hash_password
 from app.services.email_verification import (
     consume_email_verification,
@@ -274,6 +276,29 @@ def resend_verification(
     return ResendVerificationResponse(status="accepted")
 
 
+login_logger = logging.getLogger("payflow.login")
+
+
+def _record_login_outcome(outcome: str) -> None:
+    """Count and log one login outcome.
+
+    The email address, the client address and the throttle
+    fingerprint are all deliberately absent: the outcome and
+    the correlation identifier are what an operator needs,
+    and the rest is identifying. `outcome` is one of the
+    tokens declared on metrics.LOGIN_ATTEMPTS, so the metric
+    cannot grow a series from request data.
+    """
+
+    metrics.LOGIN_ATTEMPTS.increment(outcome=outcome)
+
+    log_event(
+        login_logger,
+        "identity.login",
+        outcome=outcome,
+    )
+
+
 class MerchantLoginRequest(BaseModel):
     email: EmailStr = Field(max_length=320)
     password: str = Field(min_length=1, max_length=128)
@@ -296,6 +321,8 @@ def login_merchant(
     # Keep login disabled outside local development
     # until production security controls are complete.
     if get_settings().app_env != "development":
+        _record_login_outcome("disabled")
+
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Login is not enabled",
@@ -343,6 +370,8 @@ def login_merchant(
                     )
 
     except LoginSourceRateLimited:
+        _record_login_outcome("throttled_source")
+
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many login attempts. Try again later.",
@@ -350,12 +379,27 @@ def login_merchant(
         ) from None
 
     except ClientAddressUnavailable:
+        _record_login_outcome("address_unavailable")
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Login temporarily unavailable",
+        ) from None
+
+    except SQLAlchemyError:
+        # A database failure must not look like a credential
+        # failure, and must not leak the driver's message.
+        metrics.DATABASE_FAILURES.increment(operation="login")
+        _record_login_outcome("error")
+
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Login temporarily unavailable",
         ) from None
 
     if email_limited:
+        _record_login_outcome("throttled_identifier")
+
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many login attempts. Try again later.",
@@ -363,6 +407,8 @@ def login_merchant(
         )
 
     if raw_session_token is None:
+        _record_login_outcome("invalid_credentials")
+
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
@@ -376,6 +422,8 @@ def login_merchant(
         raw_session_token,
         SESSION_LIFETIME_SECONDS,
     )
+
+    _record_login_outcome("succeeded")
 
     return MerchantLoginResponse(
         status="authenticated"

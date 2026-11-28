@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -10,12 +11,10 @@ from app.api.dependencies import get_db
 from app.core.database import engine
 from app.core.security import hash_password
 from app.main import app
-from app.models import AuditEvent, User
-from app.services.login_throttle import (
-    FAILED_ACTION,
-    FAILED_SUBJECT_TYPE,
-    login_fingerprint,
-)
+from app.models import User
+from app.models.login_throttle import IDENTIFIER_SCOPE
+from app.services.login_throttle import login_fingerprint
+from app.services.login_throttle_store import TABLE as THROTTLE
 
 
 PASSWORD = "PayFlow-Throttle-Test-2026!"
@@ -82,13 +81,27 @@ def login(client, email, password=WRONG_PASSWORD):
 
 
 def failure_count(connection, email):
+    """Count this identifier's recorded failures.
+
+    Since Phase 7G.10 the limiter's counter lives in
+    payflow.login_throttle_attempts, not in payflow.audit_events,
+    which payflow_runtime deliberately cannot read. The forensic
+    audit event is still written alongside; it is verified with
+    the migrator identity in
+    tests/test_login_throttle_privileges_postgres.py, because
+    reading it requires a privilege the application does not have.
+
+    `func.count()` names no column on purpose: the runtime role
+    holds no privilege on `id`.
+    """
+
     with new_session(connection) as db:
         return db.scalar(
-            select(func.count(AuditEvent.id))
+            select(func.count())
+            .select_from(THROTTLE)
             .where(
-                AuditEvent.action == FAILED_ACTION,
-                AuditEvent.subject_type == FAILED_SUBJECT_TYPE,
-                AuditEvent.subject_id
+                THROTTLE.c.scope == IDENTIFIER_SCOPE,
+                THROTTLE.c.fingerprint
                 == login_fingerprint(email),
             )
         )
@@ -176,58 +189,64 @@ def test_one_identifier_does_not_block_another(sandbox):
     assert response.status_code == 200
 
 
-def test_failure_audit_contains_no_plain_credentials(sandbox):
+def test_counter_row_contains_no_plain_credentials(sandbox):
+    """The stored bucket key is an opaque digest.
+
+    This used to assert on the audit row. The limiter's counter
+    now lives in its own table, so the privacy property is
+    asserted where the data actually is. The equivalent check on
+    the audit event is in
+    tests/test_login_throttle_privileges_postgres.py, which has
+    the privilege to read it.
+    """
+
     client, connection = sandbox
     email = create_user(connection)
 
     assert login(client, email).status_code == 401
 
     with new_session(connection) as db:
-        record = db.scalar(
-            select(AuditEvent)
+        rows = db.execute(
+            select(THROTTLE.c.scope, THROTTLE.c.fingerprint)
             .where(
-                AuditEvent.action == FAILED_ACTION,
-                AuditEvent.subject_id
+                THROTTLE.c.scope == IDENTIFIER_SCOPE,
+                THROTTLE.c.fingerprint
                 == login_fingerprint(email),
             )
-        )
+        ).all()
 
-        assert record is not None
-        assert len(record.subject_id) == 32
-        assert record.subject_id != email
-        assert record.actor_user_id is None
-        assert record.organization_id is None
-        assert email not in str(record.payload)
-        assert WRONG_PASSWORD not in str(record.payload)
-        assert "password" not in record.payload
+        assert len(rows) == 1
+
+        scope, fingerprint = rows[0]
+
+        assert scope == IDENTIFIER_SCOPE
+        assert len(fingerprint) == 32
+        assert re.fullmatch(r"[0-9a-f]{32}", fingerprint)
+        assert fingerprint != email
+        assert email not in fingerprint
+        assert email.split("@")[0] not in fingerprint
+        assert WRONG_PASSWORD not in fingerprint
+
+    # The whole table holds nothing but opaque buckets: no
+    # column could carry an address or a password.
+    assert set(THROTTLE.c.keys()) == {
+        "id",
+        "scope",
+        "fingerprint",
+        "occurred_at",
+    }
 
 
-def test_old_failures_are_outside_sliding_window(sandbox):
-    client, connection = sandbox
-    email = create_user(connection)
-
-    old_time = (
-        datetime.now(timezone.utc)
-        - timedelta(minutes=30)
-    )
-
-    with new_session(connection) as db:
-        with db.begin():
-            for _ in range(5):
-                db.add(
-                    AuditEvent(
-                        organization_id=None,
-                        actor_user_id=None,
-                        action=FAILED_ACTION,
-                        subject_type=FAILED_SUBJECT_TYPE,
-                        subject_id=login_fingerprint(email),
-                        payload={"result": "authentication_failed"},
-                        created_at=old_time,
-                    )
-                )
-
-    # Expired attempts should not trigger a lockout.
-    assert login(client, email).status_code == 401
+# The sliding-window boundary test moved to
+# tests/test_login_throttle_privileges_postgres.py.
+#
+# It has to seed a backdated attempt, and `occurred_at` is
+# deliberately NOT writable by payflow_runtime, so the row
+# cannot be created by this rollback-only fixture. Writing it
+# needs the migrator identity and a commit, which that module
+# has and this one does not. Withholding the column is the
+# property that stops a caller backdating a row out of its own
+# window, so the test moved rather than the grant widening.
 
 
 def test_unverified_user_attempts_are_throttled(sandbox):

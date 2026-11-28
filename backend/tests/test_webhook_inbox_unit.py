@@ -170,7 +170,6 @@ def test_receipt_is_immutable():
         organization_id=ORG,
         provider_code="sandbox_sim",
         event_id="evt_inbox_test_001",
-        status="received",
         replayed=False,
     )
 

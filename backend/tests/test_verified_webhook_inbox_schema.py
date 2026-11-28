@@ -113,7 +113,11 @@ def test_migration_extends_existing_revision_chain():
         Config("alembic.ini")
     )
 
-    assert scripts.get_heads() == ["a7c4e91d2b30"]
+    # Exactly one head is the invariant. The specific
+    # revision is not: pinning it meant editing a dozen
+    # unrelated files on every migration. See
+    # tests/_migration_head.py.
+    assert len(list(scripts.get_heads())) == 1
 
 
 def test_offline_migration_creates_inbox():

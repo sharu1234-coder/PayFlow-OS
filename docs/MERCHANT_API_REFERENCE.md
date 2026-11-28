@@ -1,0 +1,654 @@
+# PayFlow Merchant API
+
+**Sandbox only.** Every key is a sandbox key, every payment is
+simulated, and no money moves. There is no live environment yet.
+The API refuses to issue a live credential at the database level,
+not just in code.
+
+Base URL in local development:
+
+```
+http://127.0.0.1:8000
+```
+
+---
+
+## The integration, in four calls
+
+```
+1.  POST /api/v1/merchant/payment-orders      the amount you want
+2.  POST /api/v1/merchant/checkout-sessions   a URL to send a payer
+3.  (redirect your payer to checkout_url)
+4.  GET  /api/v1/merchant/payment-orders/{id} were you paid?
+```
+
+Step 3 is a redirect, not a form you render. Your payer pays on a
+page we host, so your servers never see payment details and never
+need to be in scope for handling them.
+
+---
+
+## 1. Authentication
+
+Every request carries your secret key as a bearer token:
+
+```
+Authorization: Bearer pf_sk_sbx_4f2a9c7e1b3d8056_kT9xQ...
+```
+
+A key looks like this:
+
+```
+pf_sk_sbx_4f2a9c7e1b3d8056_kT9xQ2mN...
+│     │   │                │
+│     │   │                └─ 43 characters of secret
+│     │   └─ 16-character locator; safe to log, safe to show
+│     └─ environment: sbx (sandbox). live is not issuable.
+└─ prefix
+```
+
+**The locator is safe to put in your logs and your config
+display. The part after it is not.** We store only a SHA-256
+digest of the whole string, so if you lose the key we cannot
+recover it — rotate instead.
+
+### Creating a key
+
+From your dashboard: **API keys → New API key**. Choose what the
+key may do, then record the secret shown. It is displayed once;
+there is no second chance, because there is no stored copy.
+
+### Confirm a key works
+
+```bash
+curl -s http://127.0.0.1:8000/api/v1/merchant/account \
+  -H 'Authorization: Bearer YOUR_KEY'
+```
+
+```json
+{
+  "organization_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "environment": "sandbox",
+  "key_identifier": "pf_sk_sbx_4f2a9c7e1b3d8056",
+  "granted_scopes": ["organizations.read", "payments.create", "payments.read"]
+}
+```
+
+This creates nothing, so it is safe to call from a health check.
+
+### There is no account identifier in any URL
+
+Your account comes from the key. You will not find an
+`organization_id` path segment anywhere in this API, and sending
+one in a body is a `422`. This is deliberate: there is nothing you
+can supply that selects an account, so there is nothing we can get
+wrong.
+
+### Scopes
+
+| Scope | What a key with it may do |
+| --- | --- |
+| `organizations.read` | Call `/account`. |
+| `payments.read` | Read orders, payments and checkout sessions. |
+| `payments.create` | Create orders and checkout sessions. |
+| `refunds.request` | Nothing yet — see [Refunds](#refunds). |
+| `reports.read` | Nothing yet. |
+
+A key can **never** hold `credentials.manage`, `members.manage`,
+`members.read`, `organizations.manage` or `billing.manage`,
+whatever your own role is. A stolen key therefore cannot mint more
+keys, cannot change who has access to your account, and cannot
+move your settlement destination.
+
+Requesting a scope your own role cannot delegate silently caps the
+grant rather than failing — so an owner creating a key for a
+developer gets the developer's ceiling, not the owner's.
+
+### Rotation
+
+**API keys → Rotate** issues a replacement carrying the same
+scopes. **The old key keeps working.** Nothing breaks at the
+moment you rotate; move your servers across, confirm, then revoke
+the old key. The replacement records which key it replaced, so
+your dashboard shows the lineage.
+
+### Revocation
+
+Immediate. The next request with that key is refused — no restart,
+no cache to wait for, no key operation on our side.
+
+### Every authentication failure looks identical
+
+A malformed key, an unknown key, a wrong secret, a revoked key, an
+expired key, a suspended account and an insufficient scope all
+return exactly this:
+
+```
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer
+
+{"detail": "Invalid API credential"}
+```
+
+We will not tell you which it was, because any difference you can
+observe is a difference an attacker can observe. If a key stops
+working, check your dashboard: it shows the key's state, its
+scopes, its expiry and when it was last used.
+
+---
+
+## 2. Idempotency
+
+`POST /payment-orders` **requires** an `Idempotency-Key` header:
+
+```
+Idempotency-Key: a1b2c3d4e5f6a7b8
+```
+
+10–128 characters from `A–Z a–z 0–9 _ -`. Use something you can
+regenerate from your own data — an order row's primary key works
+well — so that a retry after a timeout sends the same key.
+
+| Situation | Response |
+| --- | --- |
+| First call | `201` with the new order |
+| Same key, same body | `200` with the **original** order |
+| Same key, different body | `409 idempotency_key_reused` |
+
+The `200` versus `201` is how you tell a replay from a creation
+without comparing anything.
+
+### Checkout sessions do not take an idempotency key
+
+They do not need one. Creating a session for an order that already
+has an open one **cancels the old one** and returns a new URL. So
+retrying is safe by construction: you get a working link, and only
+the newest link works.
+
+### The hosted checkout page cannot double-charge
+
+You do not have to do anything for this. The key the page uses is
+derived from the checkout session itself, so every submission of
+one session carries the same key. A payer who double-clicks,
+refreshes mid-request, or whose browser retries the POST produces
+**one** payment attempt. So does anyone who replays the form
+deliberately.
+
+---
+
+## 3. Payment orders
+
+### Create
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/v1/merchant/payment-orders \
+  -H 'Authorization: Bearer YOUR_KEY' \
+  -H 'Idempotency-Key: order-2026-0914-attempt-1' \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "merchant_order_reference": "INV-2026-0914",
+        "amount_minor_units": 249900,
+        "currency": "INR"
+      }'
+```
+
+```json
+{
+  "id": "3f1a7c20-9e4b-4d58-8a21-5bc0e7d41f93",
+  "merchant_order_reference": "INV-2026-0914",
+  "amount_minor_units": 249900,
+  "currency": "INR",
+  "status": "open",
+  "created_at": "2026-11-28T09:35:49.702376+00:00",
+  "replayed": false
+}
+```
+
+**`amount_minor_units` is the smallest unit of the currency.**
+`249900` is ₹2,499.00, not ₹249,900. Getting this wrong by a
+factor of 100 is the most common integration mistake in payments,
+so we take only integers: a decimal or a numeric string is a
+`422`, never a rounded guess.
+
+`merchant_order_reference` must be unique in your account. Reusing
+one is `409 order_reference_taken`.
+
+### Read
+
+```bash
+curl -s http://127.0.0.1:8000/api/v1/merchant/payment-orders/ORDER_ID \
+  -H 'Authorization: Bearer YOUR_KEY'
+```
+
+```json
+{
+  "id": "3f1a7c20-9e4b-4d58-8a21-5bc0e7d41f93",
+  "merchant_order_reference": "INV-2026-0914",
+  "amount_minor_units": 249900,
+  "currency": "INR",
+  "status": "paid",
+  "derived_status": "paid",
+  "created_at": "2026-11-28T09:35:49.702376+00:00",
+  "payments": [
+    {
+      "id": "8d2e4b17-6c39-4f80-b5a1-2e7c90f41ab8",
+      "order_id": "3f1a7c20-9e4b-4d58-8a21-5bc0e7d41f93",
+      "attempt_number": 1,
+      "amount_minor_units": 249900,
+      "currency": "INR",
+      "provider_payment_id": "sim_pay_4b8c1e7a2f90d356a1b4c7e0f2938d15",
+      "status": "succeeded",
+      "created_at": "2026-11-28T09:35:51.411203+00:00",
+      "transitions": [
+        {
+          "from_status": "created",
+          "to_status": "processing",
+          "trigger": "provider_fetch",
+          "reason": "provider accepted the payment",
+          "occurred_at": "2026-11-28T09:35:51.427553+00:00"
+        },
+        {
+          "from_status": "processing",
+          "to_status": "succeeded",
+          "trigger": "provider_event",
+          "reason": "verified provider event",
+          "occurred_at": "2026-11-28T09:35:51.451449+00:00"
+        }
+      ]
+    }
+  ]
+}
+```
+
+#### Two statuses, and why you get both
+
+`status` is what we stored. `derived_status` is what the payments
+add up to. They should always agree. **If they ever disagree, you
+should be able to see it** rather than have us quietly show you
+one, so both are returned. Treat a disagreement as a reason to
+contact us, not as a value to pick between.
+
+#### `trigger` is the provenance, and you want it
+
+- `provider_fetch` — the provider answered our request directly.
+- `provider_event` — a provider webhook we verified said so.
+
+"It says succeeded" and "a signature-checked provider delivery
+said succeeded" are different facts. When a payment is disputed,
+the second is the one that settles it.
+
+#### Order status
+
+| Value | Meaning |
+| --- | --- |
+| `open` | No successful payment yet. |
+| `paid` | A payment succeeded. |
+| `cancelled` | Every attempt ended without success. |
+
+#### Payment status
+
+| Value | Meaning | Money moved? |
+| --- | --- | --- |
+| `created` | Recorded, not yet with the provider | No |
+| `processing` | The provider accepted it | Not confirmed |
+| `succeeded` | Confirmed | **Yes** |
+| `failed` | The provider refused | No |
+
+There is no status that means "probably". If we do not know, the
+payment stays `processing` and the order stays blocked — see
+[When an outcome is unknown](#when-an-outcome-is-unknown).
+
+---
+
+## 4. Checkout sessions
+
+### Create
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/v1/merchant/checkout-sessions \
+  -H 'Authorization: Bearer YOUR_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "order_id": "3f1a7c20-9e4b-4d58-8a21-5bc0e7d41f93",
+        "lifetime_minutes": 30,
+        "return_url": "https://your-shop.example/thank-you"
+      }'
+```
+
+```json
+{
+  "id": "b4c7e091-2d38-4a65-9f10-7e3b85c2a4d6",
+  "order_id": "3f1a7c20-9e4b-4d58-8a21-5bc0e7d41f93",
+  "status": "open",
+  "checkout_url": "http://127.0.0.1:8000/checkout/pf_cs_9mK2xQ...",
+  "expires_at": "2026-11-28T10:05:49.702376+00:00",
+  "created_at": "2026-11-28T09:35:49.702376+00:00",
+  "return_url": "https://your-shop.example/thank-you"
+}
+```
+
+**`checkout_url` is returned once.** It contains the session
+token, which we store only as a digest. Redirect your payer to it
+immediately; do not log it, do not email it to yourself, and do
+not put it in a page your analytics can read. If you lose it,
+create another session — it is free and it invalidates the old
+one.
+
+`lifetime_minutes` is 5–1440, default 30.
+
+### `return_url`
+
+Optional. HTTPS only (`http://localhost` is accepted in the
+sandbox so you can develop). We render it as a **button the payer
+presses**, never as an automatic redirect. Two reasons:
+
+1. A page that bounces the instant a provider answers takes away
+   the one screen that told your payer what happened — the screen
+   they will want if the charge is ever disputed.
+2. An automatic redirect to a URL you supply would make our
+   payment domain an open redirector, which is worth more to a
+   phisher than most bugs in a payment system.
+
+Rejected with `422`: plain HTTP off the loopback, embedded
+credentials (`https://you.example@evil.test`), a fragment, a
+non-web scheme, anything over 512 characters.
+
+### Read
+
+```bash
+curl -s http://127.0.0.1:8000/api/v1/merchant/checkout-sessions/SESSION_ID \
+  -H 'Authorization: Bearer YOUR_KEY'
+```
+
+```json
+{
+  "id": "b4c7e091-2d38-4a65-9f10-7e3b85c2a4d6",
+  "order_id": "3f1a7c20-9e4b-4d58-8a21-5bc0e7d41f93",
+  "status": "completed",
+  "expired": false,
+  "created_at": "2026-11-28T09:35:49.702376+00:00",
+  "expires_at": "2026-11-28T10:05:49.702376+00:00",
+  "completed_at": "2026-11-28T09:35:51.489044+00:00",
+  "payment_id": "8d2e4b17-6c39-4f80-b5a1-2e7c90f41ab8",
+  "created_via": "api",
+  "return_url": "https://your-shop.example/thank-you"
+}
+```
+
+Note what is **not** here: `checkout_url`. Reading a session back
+never returns the URL, because we cannot produce it from a digest
+and because a read endpoint that returned payment authority would
+make every `payments.read` key a payment instrument.
+
+| `status` | Meaning |
+| --- | --- |
+| `open` | Payable, until `expires_at`. |
+| `completed` | A payment was made. `payment_id` names it. |
+| `cancelled` | You replaced it, or cancelled it. |
+| `expired` | Its window closed unpaid. |
+
+`expired` is also returned as a separate boolean, because an
+`open` session past its moment is dead in effect.
+
+### What your payer sees
+
+A single page showing your business name, the amount with its
+currency, your order reference, and one button. After paying, a
+plain sentence: *Payment received*, or *Payment declined. You have
+not been charged.*
+
+The page loads no third-party script, no web font and no remote
+stylesheet, and works with JavaScript disabled.
+
+---
+
+## 5. Webhook verification
+
+**Inbound provider webhooks are received by PayFlow, not by you.**
+A separate process verifies the provider's signature before
+anything is recorded, and only a verified event can move one of
+your payments.
+
+You can see every verified delivery in your dashboard under
+**Webhooks**, including the event type, the payment reference and
+when it arrived.
+
+### Outbound webhooks to your server
+
+**Not implemented.** There is no endpoint you register and no
+signature for you to verify today. Poll
+`GET /payment-orders/{id}` after redirecting your payer, or read
+the order when they return.
+
+When outbound webhooks ship, they will be signed the way inbound
+ones are, and the scheme is recorded now so you can plan:
+
+```
+X-Payflow-Timestamp: 1795858350
+X-Payflow-Signature: v1=<hex hmac-sha256>
+```
+
+The signed message is `v1.<timestamp>.<raw request body>` and the
+HMAC key is a per-endpoint secret. Verify in constant time,
+reject a timestamp outside a few minutes, and verify **before**
+parsing the body.
+
+```python
+import hashlib
+import hmac
+
+def verify(secret: bytes, timestamp: str, body: bytes, header: str) -> bool:
+    expected = "v1=" + hmac.new(
+        secret,
+        b"v1." + timestamp.encode("ascii") + b"." + body,
+        hashlib.sha256,
+    ).hexdigest()
+
+    return hmac.compare_digest(expected, header)
+```
+
+### Rotating a webhook signing secret
+
+Not available from the dashboard or the API, and this is a
+boundary rather than missing work: the application that serves
+your dashboard holds **no database privilege of any kind** on the
+table storing provider signing secrets, and cannot load the key
+they are sealed under. Rotation is an operator procedure. See
+`docs/VERIFIER_OPERATIONS.md`.
+
+---
+
+## 6. Error codes
+
+Every error carries a stable `code` beside a message. **Branch on
+`code`**; the message may be reworded at any time.
+
+```json
+{"detail": {"code": "order_not_found", "message": "No payment order with that identifier."}}
+```
+
+| HTTP | `code` | What to do |
+| --- | --- | --- |
+| 401 | *(no code)* | `{"detail": "Invalid API credential"}`. Check the key in your dashboard. |
+| 404 | `order_not_found` | Wrong id, or it belongs to another account. |
+| 404 | `checkout_not_found` | Same, for a session. |
+| 404 | `payment_not_found` | Same, for a payment. |
+| 409 | `order_reference_taken` | Pick a different `merchant_order_reference`. |
+| 409 | `idempotency_key_reused` | Same key, different body. Use a new key. |
+| 409 | `order_not_payable` | The order is already paid or cancelled. |
+| 422 | `invalid_request` | The message names the problem. |
+| 422 | *(validation detail)* | A field failed validation; `loc` names it. |
+| 503 | `unavailable` | Retry with backoff. Nothing was created. |
+
+### An unknown object and someone else's object read the same
+
+Both are `404` with the same code. We will not confirm that an
+identifier exists in another account, so you cannot map another
+merchant's orders by comparing responses — and neither can anyone
+else.
+
+### 503 means nothing happened
+
+A `503` from a create endpoint means the transaction rolled back.
+Retry with the **same** idempotency key; you will either create
+the order or get the one your earlier call created.
+
+---
+
+## 7. When an outcome is unknown
+
+Payments have a third outcome besides success and failure: *we do
+not know yet*.
+
+If a provider accepts a payment and then becomes unreachable
+before confirming, we **do not guess**. The payment stays
+`processing`, and the order is **deliberately blocked** — a new
+payment on it returns:
+
+```
+409 {"code": "order_not_payable", ...}
+```
+
+It stays blocked until the outcome is resolved. This is the
+correct behaviour and the reason to prefer it is arithmetic: a
+blocked order costs you one support conversation, and a
+double-charged customer costs you a chargeback, a refund and the
+customer.
+
+Do not retry your way out of a `409` here. Contact support with
+the order id.
+
+---
+
+## 8. Refunds
+
+**Not implemented.** `refunds.request` can be granted to a key and
+no endpoint accepts it; the scope exists so that keys issued today
+do not need re-issuing later.
+
+What has to be true first is recorded in
+`docs/security/PHASE_7G_15_IMPLEMENTATION_REPORT.md` §9. The short
+version: the payment reference registry admits only payment
+references, the state model has no refund states, and a refund
+needs its own idempotency and its own reference ownership. None of
+that is hard; all of it is unbuilt, and inventing it halfway would
+be worse than its absence.
+
+---
+
+## 9. Fees
+
+**There are none, and there is no fee model.** Not a zero rate —
+no column, no calculation, no field on any request or response,
+nothing deducted anywhere. The amount you state when you create
+an order is the amount your payer is shown, the amount the
+provider is asked for, and the amount recorded against the order.
+
+Your payer is told this too, on the page where they decide:
+*"₹2,499.00 is the full amount. No fee is added."*
+
+**What changes when a fee model arrives.** It will be additive
+and visible:
+
+- a fee will appear as its own field on the payment, never folded
+  into `amount_minor_units`, so the amount you asked for stays
+  the amount you asked for;
+- the hosted checkout will show the payer the total and what it
+  is composed of, before the button;
+- a request body still will not accept a fee. A caller who could
+  state a fee could state a different one.
+
+Nothing in your integration needs to anticipate it. If you are
+reconciling today, `amount_minor_units` is the whole figure.
+
+---
+
+## 10. Rate limits
+
+**None enforced today.** Do not read that as a licence: it is a
+known gap, recorded in the Phase 7G.16 report §9, and it will
+arrive before any live environment. Build retry with backoff now
+and you will not have to revisit it.
+
+---
+
+## 11. Sandbox behaviour
+
+Your account is activated for the simulated provider with a fixed
+outcome, chosen by an operator — not by anything you send. That is
+deliberate: a caller who could choose a payment's outcome could
+choose success.
+
+| Scenario | What happens |
+| --- | --- |
+| `success` | Accepted, then confirmed. `succeeded`. |
+| `pending` | Accepted, stays `processing` until an event arrives. |
+| `declined` | Refused. `failed`. Nothing moved. |
+| `timeout_after_accept` | Accepted, then silence. Order blocks. |
+| `unavailable_before_accept` | Refused before accepting. Nothing moved. |
+
+Ask for the scenario you want to test. The last two are worth
+testing against: they are what a real outage looks like, and
+`timeout_after_accept` is the one that exercises §7.
+
+---
+
+## 12. A complete sandbox run
+
+```bash
+KEY='pf_sk_sbx_...'
+BASE='http://127.0.0.1:8000'
+
+# 1. confirm the key
+curl -s "$BASE/api/v1/merchant/account" \
+  -H "Authorization: Bearer $KEY"
+
+# 2. an order for 2,499.00
+ORDER=$(curl -s -X POST "$BASE/api/v1/merchant/payment-orders" \
+  -H "Authorization: Bearer $KEY" \
+  -H "Idempotency-Key: demo-$(date +%s)" \
+  -H 'Content-Type: application/json' \
+  -d '{"merchant_order_reference":"DEMO-1",
+       "amount_minor_units":249900,
+       "currency":"INR"}' | python -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+
+# 3. a checkout link
+curl -s -X POST "$BASE/api/v1/merchant/checkout-sessions" \
+  -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -d "{\"order_id\":\"$ORDER\"}" | python -m json.tool
+
+# 4. open checkout_url in a browser and press Pay, then:
+curl -s "$BASE/api/v1/merchant/payment-orders/$ORDER" \
+  -H "Authorization: Bearer $KEY" | python -m json.tool
+```
+
+Runnable versions in [`examples/`](../examples/): `curl`, Python
+and Node, each about forty lines with no dependency beyond the
+standard library.
+
+---
+
+## 13. What this API will not do
+
+Stated plainly, because knowing the shape of a system's refusals
+is part of integrating with it.
+
+- **It will not accept a payment status from you.** No endpoint
+  takes `status`, `state`, `provider_payment_id`, `provider_code`,
+  `paid`, `captured` or `settled` in a request body. A caller who
+  could state that a payment succeeded would be a caller who could
+  state that a payment succeeded.
+- **It will not accept an amount at payment time.** The amount
+  comes from the stored order, every time the checkout page
+  renders. You cannot change what a payer agreed to by editing
+  anything.
+- **It will not deduct a fee.** See §9. There is no fee model, so
+  `amount_minor_units` is the whole figure everywhere it
+  appears.
+- **It will not let a key manage keys.** See
+  [Scopes](#scopes).
+- **It will not show a secret twice.** Not as a policy — we store
+  digests, so there is nothing to show.
+- **It will not tell you why authentication failed.** See
+  [Every authentication failure looks identical](#every-authentication-failure-looks-identical).

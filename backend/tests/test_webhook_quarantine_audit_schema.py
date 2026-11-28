@@ -78,7 +78,14 @@ def test_migration_revision_and_head():
     assert migration.down_revision == "f3c2a119b607"
 
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert scripts.get_heads() == ["a7c4e91d2b30"]
+
+    # This migration is no longer the head; the credential
+    # foundation now follows it.
+    # Exactly one head is the invariant. The specific
+    # revision is not: pinning it meant editing a dozen
+    # unrelated files on every migration. See
+    # tests/_migration_head.py.
+    assert len(list(scripts.get_heads())) == 1
 
 
 def test_audit_columns_are_minimal():

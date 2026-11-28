@@ -1,0 +1,990 @@
+"""The merchant server-to-server API.
+
+Phase 7G.16, items 2, 5 and 9. Authenticated by API key, scoped
+per route, and tenant-isolated by construction.
+
+    POST /api/v1/merchant/payment-orders
+    GET  /api/v1/merchant/payment-orders/{order_id}
+    POST /api/v1/merchant/checkout-sessions
+    GET  /api/v1/merchant/checkout-sessions/{session_id}
+    GET  /api/v1/merchant/payments/{attempt_id}
+    GET  /api/v1/merchant/account
+
+There is no organization identifier in any of those paths
+=========================================================
+
+That is the design, not an abbreviation. The organization comes
+from the credential row the presented key matched, so there is
+nothing a caller can supply that selects a tenant and therefore
+nothing to get wrong. A test asserts no handler here declares an
+``organization_id`` parameter.
+
+The integration a merchant actually writes
+==========================================
+
+    1. POST /payment-orders       with an Idempotency-Key
+    2. POST /checkout-sessions    for that order
+    3. redirect the payer to  checkout_url
+    4. receive the webhook, or GET /payment-orders/{id}
+
+Four calls, and step 3 is a redirect rather than a form the
+merchant renders, which is the entire point of a hosted checkout:
+the merchant never touches payment data.
+
+``docs/MERCHANT_API_REFERENCE.md`` is the contract, with
+copy-paste examples in ``examples/``.
+
+What a request body may contain
+===============================
+
+An order's amount, currency and merchant reference -- those are
+the merchant's own facts and the merchant is entitled to state
+them. A checkout session's lifetime and return URL, both
+validated and bounded.
+
+What no request body may contain, on any route, ever: a payment
+status, a provider payment reference, a provider code, an attempt
+identifier, an organization identifier or a fee. Those are either
+server-derived or provider-supplied, and a caller that could
+state one could state a payment had succeeded. A test asserts the
+request models declare none of them, and ``extra="forbid"`` means
+sending one is a 422 rather than a silently ignored field.
+
+Error shaping
+=============
+
+Each error carries a stable machine-readable ``code`` beside its
+message, because an integrator needs to branch on something that
+will not change when the prose improves.
+``docs/MERCHANT_API_REFERENCE.md`` lists every code.
+
+An unknown object and another tenant's object both return the same
+404 with the same code. Nothing returns an exception message, a
+database error or an internal identifier.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.api.dependencies import get_db
+from app.api.merchant_auth import require_api_scope
+from app.core import metrics
+from app.core.config import get_settings
+from app.credentials.api_key_policy import MerchantApiPrincipal
+from app.payments.checkout_policy import (
+    DEFAULT_LIFETIME_MINUTES,
+    MAX_LIFETIME_MINUTES,
+    MAX_RETURN_URL_CHARS,
+    MIN_LIFETIME_MINUTES,
+)
+from app.models.payments import PaymentOrder
+from app.payments.contracts import (
+    MAX_MINOR_UNITS,
+    CreatePaymentCommand,
+    Money,
+)
+from app.services.checkout_sessions import (
+    CheckoutAccessDenied,
+    CheckoutNotFound,
+    CheckoutOrderUnavailable,
+    CheckoutRejected,
+    CheckoutServiceError,
+    CheckoutUnavailable,
+    create_checkout_session,
+    read_checkout_session,
+)
+from app.services.payment_order_idempotency import (
+    PaymentIdempotencyKeyConflict,
+    PaymentIdempotencyStateUnavailable,
+    create_payment_order_idempotent,
+)
+from app.services.payment_orders import (
+    PaymentOrderAccessDenied,
+    PaymentOrderReferenceConflict,
+)
+from app.services.payment_status import (
+    AttemptStatusView,
+    OrderStatusView,
+    PaymentStatusAccessDenied,
+    PaymentStatusNotFound,
+    PaymentStatusUnavailable,
+    read_payment_attempt,
+    read_payment_order,
+)
+
+
+router = APIRouter(
+    prefix="/api/v1/merchant",
+    tags=["Merchant API"],
+)
+
+
+# Stable, documented error codes. An integrator branches on these;
+# the prose beside them may be improved at any time.
+CODES = {
+    "order_not_found": "No payment order with that identifier.",
+    "checkout_not_found": (
+        "No checkout session with that identifier."
+    ),
+    "payment_not_found": "No payment with that identifier.",
+    "order_reference_taken": (
+        "This merchant_order_reference is already used by "
+        "another order."
+    ),
+    "idempotency_key_reused": (
+        "This Idempotency-Key was used for a different request."
+    ),
+    "order_not_payable": (
+        "This order cannot take a checkout session."
+    ),
+    "invalid_request": "The request was rejected.",
+    "unavailable": "The service is temporarily unavailable.",
+}
+
+
+def _fail(code: str, http_status: int) -> HTTPException:
+    return HTTPException(
+        status_code=http_status,
+        detail={"code": code, "message": CODES[code]},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+
+def _checkout_url(request: Request, token: str) -> str:
+    """The absolute URL a merchant redirects a payer to.
+
+    Built from the request's own origin rather than a configured
+    base, so a deployment behind a different host does not need a
+    second place to keep its public name. The token is in the path
+    because it is the authority; the response carrying it is
+    ``no-store`` and the merchant is told, in the reference, that
+    it is a secret shown once.
+    """
+
+    return str(request.base_url).rstrip("/") + f"/checkout/{token}"
+
+
+# ---------------------------------------------------------------
+# Request models. Note what is absent; see the module docstring.
+# ---------------------------------------------------------------
+
+
+class CreateOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    merchant_order_reference: str = Field(
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+        description=(
+            "Your own identifier for this order. Unique within "
+            "your organization."
+        ),
+    )
+
+    amount_minor_units: int = Field(
+        strict=True,
+        gt=0,
+        le=MAX_MINOR_UNITS,
+        description=(
+            "The amount in the currency's smallest unit. "
+            "249900 is INR 2,499.00."
+        ),
+    )
+
+    currency: str = Field(
+        min_length=3,
+        max_length=3,
+        pattern=r"^[A-Z]{3}$",
+    )
+
+
+class CreateCheckoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    # `strict=False` on this field only, and it is load-bearing.
+    #
+    # The model is `strict=True`, which is what stops
+    # `"249900"` or `249900.0` being coerced into an amount. But
+    # under strict validation a `UUID` field demands an actual
+    # `uuid.UUID` instance, and JSON has no such thing -- so the
+    # endpoint refused every real request with "Input should be
+    # an instance of UUID" and was unusable by any HTTP client.
+    #
+    # Relaxing this one field accepts the canonical string form
+    # and still parses it to a `UUID`: a malformed identifier is
+    # refused, and every other field keeps full strictness. A
+    # test in `tests/test_merchant_api.py` posts a JSON string
+    # through the real model, because this defect is invisible to
+    # any test that constructs the model in Python.
+    order_id: uuid.UUID = Field(
+        strict=False,
+        description="The payment order this checkout is for.",
+    )
+
+    lifetime_minutes: int = Field(
+        default=DEFAULT_LIFETIME_MINUTES,
+        strict=True,
+        ge=MIN_LIFETIME_MINUTES,
+        le=MAX_LIFETIME_MINUTES,
+    )
+
+    return_url: str | None = Field(
+        default=None,
+        max_length=MAX_RETURN_URL_CHARS,
+        description=(
+            "Where the payer is offered a link back to after "
+            "paying. HTTPS only. Rendered as a button the payer "
+            "presses, never as an automatic redirect."
+        ),
+    )
+
+
+# ---------------------------------------------------------------
+# Response models.
+# ---------------------------------------------------------------
+
+
+class OrderResponse(BaseModel):
+    id: uuid.UUID
+    merchant_order_reference: str
+    amount_minor_units: int
+    currency: str
+    status: str
+    created_at: str
+
+
+class CreateOrderResponse(OrderResponse):
+    replayed: bool
+
+
+class TransitionResponse(BaseModel):
+    from_status: str
+    to_status: str
+    trigger: str
+    reason: str
+    occurred_at: str
+
+
+class PaymentResponse(BaseModel):
+    id: uuid.UUID
+    order_id: uuid.UUID
+    attempt_number: int
+    amount_minor_units: int
+    currency: str
+    provider_payment_id: str | None
+    status: str
+    created_at: str
+    transitions: list[TransitionResponse]
+
+
+class OrderDetailResponse(OrderResponse):
+    derived_status: str
+    payments: list[PaymentResponse]
+
+
+class CheckoutResponse(BaseModel):
+    """A created checkout session.
+
+    ``checkout_url`` is present **only** on the response that
+    created the session. It contains the session token, which is
+    never stored in a retrievable form and never returned again;
+    a test asserts the retrieval route's model has no such field.
+    """
+
+    id: uuid.UUID
+    order_id: uuid.UUID
+    status: str
+    checkout_url: str
+    expires_at: str
+    created_at: str
+    return_url: str | None
+
+
+class CheckoutDetailResponse(BaseModel):
+    id: uuid.UUID
+    order_id: uuid.UUID
+    status: str
+    expired: bool
+    created_at: str
+    expires_at: str
+    completed_at: str | None
+    payment_id: uuid.UUID | None
+    created_via: str
+    return_url: str | None
+
+
+class AccountResponse(BaseModel):
+    """Who the presented key belongs to.
+
+    The first call an integrator makes, because it answers "is my
+    key working and which account is it for" in one request
+    without creating anything.
+    """
+
+    organization_id: uuid.UUID
+    environment: str
+    key_identifier: str
+    granted_scopes: list[str]
+
+
+# ---------------------------------------------------------------
+# Serialization.
+# ---------------------------------------------------------------
+
+
+def _payment(view: AttemptStatusView) -> PaymentResponse:
+    return PaymentResponse(
+        id=view.attempt_id,
+        order_id=view.order_id,
+        attempt_number=view.attempt_number,
+        amount_minor_units=view.amount.minor_units,
+        currency=view.amount.currency,
+        provider_payment_id=view.provider_payment_id,
+        status=view.state.value,
+        created_at=view.created_at.isoformat(),
+        transitions=[
+            TransitionResponse(
+                from_status=item.from_state.value,
+                to_status=item.to_state.value,
+                trigger=item.trigger,
+                reason=item.reason,
+                occurred_at=item.occurred_at.isoformat(),
+            )
+            for item in view.transitions
+        ],
+    )
+
+
+def _order_detail(view: OrderStatusView) -> OrderDetailResponse:
+    return OrderDetailResponse(
+        id=view.order_id,
+        merchant_order_reference=view.merchant_order_reference,
+        amount_minor_units=view.amount.minor_units,
+        currency=view.amount.currency,
+        status=view.status,
+        derived_status=view.derived_state.value,
+        created_at=view.created_at.isoformat(),
+        payments=[_payment(item) for item in view.attempts],
+    )
+
+
+# ---------------------------------------------------------------
+# Routes.
+# ---------------------------------------------------------------
+
+
+@router.get(
+    "/account",
+    response_model=AccountResponse,
+    summary="Confirm which account a key belongs to",
+)
+def read_account_api(
+    response: Response,
+    principal: MerchantApiPrincipal = Depends(
+        require_api_scope("organizations.read")
+    ),
+    db: Session = Depends(get_db),
+) -> AccountResponse:
+    """Echo the authenticated principal. Creates nothing.
+
+    The session is committed rather than rolled back because
+    authentication records a coarse usage sample, and a merchant
+    looking at "last used" in their dashboard should see the
+    effect of a successful call.
+    """
+
+    _no_store(response)
+
+    db.commit()
+
+    return AccountResponse(
+        organization_id=principal.organization_id,
+        environment=principal.environment,
+        key_identifier=principal.key_identifier,
+        granted_scopes=sorted(principal.granted_scopes),
+    )
+
+
+@router.post(
+    "/payment-orders",
+    response_model=CreateOrderResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a payment order",
+    responses={
+        status.HTTP_200_OK: {
+            "model": CreateOrderResponse,
+            "description": "Idempotent replay of an earlier call",
+        },
+        status.HTTP_409_CONFLICT: {
+            "description": "Reference or idempotency key conflict"
+        },
+    },
+)
+def create_order_api(
+    payload: CreateOrderRequest,
+    response: Response,
+    idempotency_key: str = Header(
+        ...,
+        alias="Idempotency-Key",
+        min_length=10,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9_-]{10,128}$",
+        description=(
+            "Required. Retrying with the same key and the same "
+            "body returns the original order instead of creating "
+            "a second one."
+        ),
+    ),
+    principal: MerchantApiPrincipal = Depends(
+        require_api_scope("payments.create")
+    ),
+    db: Session = Depends(get_db),
+) -> CreateOrderResponse:
+    """Create one order, idempotently.
+
+    The organization is the credential's own; there is no way to
+    name another one.
+    """
+
+    _no_store(response)
+
+    try:
+        command = CreatePaymentCommand(
+            organization_id=principal.organization_id,
+            order_reference=payload.merchant_order_reference,
+            amount=Money(
+                minor_units=payload.amount_minor_units,
+                currency=payload.currency,
+            ),
+            idempotency_key=idempotency_key,
+        )
+
+    except (TypeError, ValueError):
+        # The request model already enforces every shape this
+        # could reject, so reaching here means the two
+        # validations disagree. Reported as a client error
+        # rather than a 500, because the caller can still see
+        # which field it was from the model's own constraints.
+        raise _fail(
+            "invalid_request",
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+        ) from None
+
+    try:
+        result = create_payment_order_idempotent(
+            db,
+            principal=principal,
+            command=command,
+        )
+
+        # Read back the server-assigned creation time, in the
+        # same transaction, so the create and read responses
+        # carry the same fields. `CreatedPaymentOrder` does not
+        # include it, and a response that omitted it on create
+        # and included it on read would be a contract an
+        # integrator has to special-case.
+        created_at = db.scalar(
+            select(PaymentOrder.created_at).where(
+                PaymentOrder.organization_id
+                == principal.organization_id,
+                PaymentOrder.id == result.order.id,
+            )
+        )
+
+        db.commit()
+
+    except PaymentOrderAccessDenied:
+        db.rollback()
+
+        # The key authenticated and carries payments.create, so
+        # reaching here means the organization is no longer
+        # active. Reported as unavailable rather than as a
+        # permission problem, which it is not.
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except PaymentOrderReferenceConflict:
+        db.rollback()
+
+        raise _fail(
+            "order_reference_taken",
+            status.HTTP_409_CONFLICT,
+        ) from None
+
+    except PaymentIdempotencyKeyConflict:
+        db.rollback()
+
+        raise _fail(
+            "idempotency_key_reused",
+            status.HTTP_409_CONFLICT,
+        ) from None
+
+    except PaymentIdempotencyStateUnavailable:
+        db.rollback()
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        metrics.DATABASE_FAILURES.increment(
+            operation="payment_order"
+        )
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    if result.replayed:
+        response.status_code = status.HTTP_200_OK
+
+    return CreateOrderResponse(
+        id=result.order.id,
+        merchant_order_reference=(
+            result.order.merchant_order_reference
+        ),
+        amount_minor_units=result.order.amount.minor_units,
+        currency=result.order.amount.currency,
+        status=result.order.status,
+        created_at=(
+            created_at.isoformat()
+            if created_at is not None
+            else ""
+        ),
+        replayed=result.replayed,
+    )
+
+
+@router.get(
+    "/payment-orders/{order_id}",
+    response_model=OrderDetailResponse,
+    summary="Read an order with every payment made against it",
+    responses={
+        status.HTTP_404_NOT_FOUND: {
+            "description": "No such order in this account"
+        },
+    },
+)
+def read_order_api(
+    order_id: uuid.UUID,
+    response: Response,
+    principal: MerchantApiPrincipal = Depends(
+        require_api_scope("payments.read")
+    ),
+    db: Session = Depends(get_db),
+) -> OrderDetailResponse:
+    """The authoritative answer to "was this order paid".
+
+    Both the stored ``status`` and the ``derived_status``
+    computed from the payments are returned. If they ever
+    disagree, an integrator should be able to see that rather
+    than have one silently preferred.
+    """
+
+    _no_store(response)
+
+    try:
+        view = read_payment_order(
+            db,
+            principal=principal,
+            organization_id=principal.organization_id,
+            order_id=order_id,
+        )
+
+        db.commit()
+
+    except (
+        PaymentStatusAccessDenied,
+        PaymentStatusNotFound,
+    ):
+        db.rollback()
+
+        raise _fail(
+            "order_not_found",
+            status.HTTP_404_NOT_FOUND,
+        ) from None
+
+    except PaymentStatusUnavailable:
+        db.rollback()
+
+        metrics.INTERNAL_ERRORS.increment(
+            component="payment_order"
+        )
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        metrics.DATABASE_FAILURES.increment(
+            operation="payment_order"
+        )
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return _order_detail(view)
+
+
+@router.get(
+    "/payments/{payment_id}",
+    response_model=PaymentResponse,
+    summary="Read one payment with its history",
+    responses={
+        status.HTTP_404_NOT_FOUND: {
+            "description": "No such payment in this account"
+        },
+    },
+)
+def read_payment_api(
+    payment_id: uuid.UUID,
+    response: Response,
+    principal: MerchantApiPrincipal = Depends(
+        require_api_scope("payments.read")
+    ),
+    db: Session = Depends(get_db),
+) -> PaymentResponse:
+    """One payment attempt and every transition it has made.
+
+    ``transitions`` carries ``trigger``, which says where each
+    state change came from: ``provider_fetch`` for a synchronous
+    provider answer, ``provider_event`` for a verified webhook.
+    An integrator reconciling a dispute needs that provenance,
+    not just the final state.
+    """
+
+    _no_store(response)
+
+    try:
+        view = read_payment_attempt(
+            db,
+            principal=principal,
+            organization_id=principal.organization_id,
+            attempt_id=payment_id,
+        )
+
+        db.commit()
+
+    except (
+        PaymentStatusAccessDenied,
+        PaymentStatusNotFound,
+    ):
+        db.rollback()
+
+        raise _fail(
+            "payment_not_found",
+            status.HTTP_404_NOT_FOUND,
+        ) from None
+
+    except PaymentStatusUnavailable:
+        db.rollback()
+
+        metrics.INTERNAL_ERRORS.increment(
+            component="payment_attempt"
+        )
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        metrics.DATABASE_FAILURES.increment(
+            operation="payment_attempt"
+        )
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return _payment(view)
+
+
+@router.post(
+    "/checkout-sessions",
+    response_model=CheckoutResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a hosted checkout session",
+    responses={
+        status.HTTP_404_NOT_FOUND: {
+            "description": "No such order in this account"
+        },
+        status.HTTP_409_CONFLICT: {
+            "description": "The order cannot take a checkout"
+        },
+        status.HTTP_422_UNPROCESSABLE_CONTENT: {
+            "description": "The return URL was rejected"
+        },
+    },
+)
+def create_checkout_api(
+    payload: CreateCheckoutRequest,
+    request: Request,
+    response: Response,
+    principal: MerchantApiPrincipal = Depends(
+        require_api_scope("payments.create")
+    ),
+    db: Session = Depends(get_db),
+) -> CheckoutResponse:
+    """Mint a checkout URL and return it exactly once.
+
+    Creating a session for an order that already has an open one
+    **supersedes** it: the previous URL stops working immediately.
+    That is what a merchant asking for a second link means, and it
+    is safer than two live links for one amount.
+
+    ``checkout_url`` contains the session token. It is returned
+    here and never again, because only its SHA-256 is stored.
+    """
+
+    _no_store(response)
+
+    try:
+        issued = create_checkout_session(
+            db,
+            principal=principal,
+            organization_id=principal.organization_id,
+            order_id=payload.order_id,
+            lifetime_minutes=payload.lifetime_minutes,
+            return_url=payload.return_url,
+        )
+
+        url = _checkout_url(request, issued.token)
+
+        db.commit()
+
+    except (CheckoutAccessDenied, CheckoutNotFound):
+        db.rollback()
+
+        metrics.CHECKOUT_SESSIONS.increment(
+            path="api",
+            outcome="denied",
+        )
+
+        raise _fail(
+            "order_not_found",
+            status.HTTP_404_NOT_FOUND,
+        ) from None
+
+    except CheckoutOrderUnavailable:
+        db.rollback()
+
+        metrics.CHECKOUT_SESSIONS.increment(
+            path="api",
+            outcome="order_unavailable",
+        )
+
+        raise _fail(
+            "order_not_payable",
+            status.HTTP_409_CONFLICT,
+        ) from None
+
+    except CheckoutRejected as rejection:
+        db.rollback()
+
+        metrics.CHECKOUT_SESSIONS.increment(
+            path="api",
+            outcome="rejected",
+        )
+
+        # The one place a message from a service reaches a
+        # caller, and it is safe: these are the merchant's own
+        # inputs, so naming the problem helps them integrate and
+        # tells an attacker nothing they did not send. The
+        # messages are written in `checkout_policy` for exactly
+        # this audience.
+        raise HTTPException(
+            status_code=(
+                status.HTTP_422_UNPROCESSABLE_CONTENT
+            ),
+            detail={
+                "code": "invalid_request",
+                "message": str(rejection),
+            },
+            headers={"Cache-Control": "no-store"},
+        ) from None
+
+    except CheckoutUnavailable:
+        db.rollback()
+
+        metrics.CHECKOUT_SESSIONS.increment(
+            path="api",
+            outcome="unavailable",
+        )
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except (CheckoutServiceError, SQLAlchemyError):
+        db.rollback()
+
+        metrics.CHECKOUT_SESSIONS.increment(
+            path="api",
+            outcome="error",
+        )
+
+        metrics.DATABASE_FAILURES.increment(
+            operation="checkout_session"
+        )
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    metrics.CHECKOUT_SESSIONS.increment(
+        path="api",
+        outcome="created",
+    )
+
+    return CheckoutResponse(
+        id=issued.id,
+        order_id=issued.order_id,
+        status=issued.status,
+        checkout_url=url,
+        expires_at=issued.expires_at.isoformat(),
+        created_at=issued.created_at.isoformat(),
+        return_url=issued.return_url,
+    )
+
+
+@router.get(
+    "/checkout-sessions/{session_id}",
+    response_model=CheckoutDetailResponse,
+    summary="Read a checkout session",
+    responses={
+        status.HTTP_404_NOT_FOUND: {
+            "description": "No such session in this account"
+        },
+    },
+)
+def read_checkout_api(
+    session_id: uuid.UUID,
+    response: Response,
+    principal: MerchantApiPrincipal = Depends(
+        require_api_scope("payments.read")
+    ),
+    db: Session = Depends(get_db),
+) -> CheckoutDetailResponse:
+    """A session's state, with no URL and no token.
+
+    Deliberately asymmetric with creation: the token exists only
+    in the creating response. A retrieval that returned it would
+    make every read of this endpoint equivalent to holding the
+    payment authority, and the stored digest cannot produce it
+    anyway.
+    """
+
+    _no_store(response)
+
+    try:
+        summary = read_checkout_session(
+            db,
+            principal=principal,
+            organization_id=principal.organization_id,
+            session_id=session_id,
+        )
+
+        db.commit()
+
+    except (CheckoutAccessDenied, CheckoutNotFound):
+        db.rollback()
+
+        raise _fail(
+            "checkout_not_found",
+            status.HTTP_404_NOT_FOUND,
+        ) from None
+
+    except CheckoutUnavailable:
+        db.rollback()
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        metrics.DATABASE_FAILURES.increment(
+            operation="checkout_session"
+        )
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return CheckoutDetailResponse(
+        id=summary.id,
+        order_id=summary.order_id,
+        status=summary.status,
+        expired=summary.expired,
+        created_at=summary.created_at.isoformat(),
+        expires_at=summary.expires_at.isoformat(),
+        completed_at=(
+            summary.completed_at.isoformat()
+            if summary.completed_at is not None
+            else None
+        ),
+        payment_id=summary.attempt_id,
+        created_via=summary.created_via,
+        return_url=summary.return_url,
+    )

@@ -1,14 +1,33 @@
 ﻿"""Rollback-isolated HTTP integration tests for payment orders.
 
-These tests require PAYFLOW_HTTP_TEST_DB to name the approved
-disposable database. They must never use the original payflow_db.
+Only get_db is overridden, to connect FastAPI to the attested
+disposable database. Cookie authentication, CSRF, authorization
+and payment services execute normally.
 
-Only get_db is overridden, to connect FastAPI to the disposable
-database. Cookie authentication, CSRF, authorization and payment
-services execute normally.
+Phase 7G.10 repaired this file's target guard, which was
+self-contradictory and therefore unrunnable anywhere. It required
+PAYFLOW_HTTP_TEST_DB to equal a hardcoded disposable database
+name that no longer exists, AND required the configured
+DATABASE_URL to name `payflow_db`, AND then built its own engine
+for that disposable name on the same host and port -- which was
+the protected port 5432. No environment could satisfy all three,
+so the suite skipped in CI and could not have run safely if it
+had not.
 
-Fixture INSERT privileges must be granted temporarily and revoked
-after the targeted integration-test invocation.
+It now resolves its target from the declared approved target, the
+same value the session connection guard enforces, and verifies
+the live server against the administrator's attestation.
+
+PAYFLOW_HTTP_TEST_DB remains the opt-in switch, with the two
+outcomes kept deliberately distinct:
+
+    absent          the suite skips, because this target is
+                    optional
+
+    present but not the declared target
+                    the suite FAILS, because a selector naming
+                    some other database is a misconfiguration
+                    and must not pass quietly
 """
 
 import os
@@ -19,14 +38,15 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
+from tests import _lab_target as lab
+
 from app.api.dependencies import get_db
-from app.core.config import get_settings
 from app.core.security import hash_secure_token
 from app.main import app
+from app.core.tenant_context import bind_tenant
 from app.models import (
     MerchantProfile,
     Organization,
@@ -40,12 +60,13 @@ from app.models.payments import (
 )
 
 
-TARGET_DB = (
-    "payflow_payment_drill_20261117_020846_9fbac781"
-)
+SELECTOR_VAR = "PAYFLOW_HTTP_TEST_DB"
 
+# Absence is the only reason to skip. A selector that is present
+# but names the wrong database is a misconfiguration, and the
+# fixture raises rather than skipping, so it cannot pass quietly.
 pytestmark = pytest.mark.skipif(
-    not os.environ.get("PAYFLOW_HTTP_TEST_DB"),
+    not os.environ.get(SELECTOR_VAR),
     reason="Requires explicit disposable PostgreSQL test database",
 )
 
@@ -67,7 +88,19 @@ def session_for(connection):
 
 
 def counts(connection, organization_id):
+    """Verification counts for one tenant, as the runtime role.
+
+    The tenant context is bound explicitly because Phase 7G.12
+    put the idempotency records under row-level security, and
+    this read is a harness check rather than an authorized
+    application call. Binding one tenant at a time is also what
+    makes the count a per-tenant count rather than a global one,
+    which is what every caller here assumes.
+    """
+
     with session_for(connection) as db:
+        bind_tenant(db, organization_id)
+
         orders = db.scalar(
             select(func.count())
             .select_from(PaymentOrder)
@@ -91,37 +124,26 @@ def counts(connection, organization_id):
 
 @pytest.fixture
 def sandbox():
-    settings = get_settings()
-    url = make_url(settings.database_url)
+    requested = os.environ.get(SELECTOR_VAR, "").strip()
 
-    requested = os.environ.get("PAYFLOW_HTTP_TEST_DB")
+    # Fail closed on a selector that names anything other than
+    # the declared, attested target. `declared_target` itself
+    # refuses the protected port, so a selector pointing there
+    # cannot get past this line.
+    host, port, database = lab.declared_target()
 
-    if requested != TARGET_DB:
+    if requested != database:
         raise RuntimeError(
-            "Only the approved disposable DB is allowed"
+            f"{SELECTOR_VAR} names a database that is not the "
+            "declared approved target"
         )
 
-    if settings.app_env != "development":
-        raise RuntimeError("Development mode is required")
-
-    if url.database != "payflow_db":
-        raise RuntimeError(
-            "Expected original configuration was not found"
-        )
-
-    if url.username != "payflow_runtime":
-        raise RuntimeError("Unexpected runtime DB role")
-
-    if url.host not in ("localhost", "127.0.0.1"):
-        raise RuntimeError("Remote database is prohibited")
-
-    if url.port not in (None, 5432):
-        raise RuntimeError("Unexpected PostgreSQL port")
-
+    # role_url re-checks app_env, the role, the driver, the host,
+    # the port and the database against the declared target.
     engine = create_engine(
-        url.set(database=TARGET_DB),
+        lab.role_url(lab.RUNTIME_ROLE),
         poolclass=NullPool,
-        connect_args={"connect_timeout": 5},
+        connect_args={"connect_timeout": 10},
     )
 
     original_overrides = dict(app.dependency_overrides)
@@ -131,37 +153,37 @@ def sandbox():
             outer = connection.begin()
 
             try:
-                identity = connection.execute(
-                    text("""
-                        SELECT
-                            current_database(),
-                            current_user
-                    """)
-                ).one()
+                # Confirms the connected server is the attested
+                # lab, including its postmaster start time, so a
+                # stale attestation cannot be reused.
+                lab.verify_connected_server(
+                    connection,
+                    expected_role=lab.RUNTIME_ROLE,
+                )
 
-                if identity != (TARGET_DB, "payflow_runtime"):
+                # Fail closed if this suite's own synthetic rows
+                # survived an earlier run.
+                #
+                # Scoped to this suite's identifiers rather than
+                # asserting that whole tables are empty. The old
+                # whole-table check assumed a database created
+                # solely for this file; against the shared CI
+                # database, where the rest of the suite also
+                # writes, it would fail for reasons that have
+                # nothing to do with this file.
+                leftovers = connection.execute(
+                    text(
+                        "SELECT count(*) FROM payflow.users "
+                        "WHERE email LIKE :pattern"
+                    ),
+                    {"pattern": "api-http-%@example.com"},
+                ).scalar_one()
+
+                if leftovers:
                     raise RuntimeError(
-                        "Test connection identity mismatch"
+                        "Synthetic rows from an earlier run of "
+                        "this suite are still present"
                     )
-
-                # Fail closed if prior synthetic records remain.
-                for table in (
-                    "users",
-                    "user_sessions",
-                    "organizations",
-                    "organization_memberships",
-                    "merchant_profiles",
-                    "payment_orders",
-                    "payment_idempotency_records",
-                ):
-                    existing = connection.exec_driver_sql(
-                        f"SELECT COUNT(*) FROM payflow.{table}"
-                    ).scalar_one()
-
-                    if existing != 0:
-                        raise RuntimeError(
-                            f"Disposable table is not empty: {table}"
-                        )
 
                 actors = {}
                 tokens = {}
@@ -191,7 +213,13 @@ def sandbox():
                                 display_name=(
                                     "HTTP Test " + role
                                 ),
-                                is_active=True,
+                                # is_active is omitted, not
+                                # changed: its server default is
+                                # already true, and the runtime
+                                # role deliberately holds no
+                                # INSERT privilege on it, so the
+                                # application cannot activate a
+                                # user.
                                 email_verified_at=(
                                     datetime.now(timezone.utc)
                                 ),
@@ -202,13 +230,18 @@ def sandbox():
 
                         db.flush()
 
+                        # status is omitted, not changed: its
+                        # server default is already 'active', and
+                        # the runtime role deliberately holds no
+                        # INSERT privilege on it, so the
+                        # application cannot choose a tenant's
+                        # status.
                         org_a = Organization(
                             name="HTTP Integration Alpha",
                             slug=(
                                 "http-alpha-"
                                 + uuid.uuid4().hex[:16]
                             ),
-                            status="active",
                         )
 
                         org_b = Organization(
@@ -217,7 +250,6 @@ def sandbox():
                                 "http-beta-"
                                 + uuid.uuid4().hex[:16]
                             ),
-                            status="active",
                         )
 
                         db.add_all([org_a, org_b])

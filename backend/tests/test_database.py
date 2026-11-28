@@ -59,9 +59,13 @@ def test_database_readiness_failure_is_safe(monkeypatch):
         def connect(self):
             raise SQLAlchemyError("private database details")
 
+    # The readiness route resolves the engine when a request
+    # arrives rather than at import, so that importing the health
+    # router does not build a connection pool. The stand-in is
+    # therefore the accessor, not a module-level engine object.
     monkeypatch.setattr(
-        "app.api.health.engine",
-        UnavailableEngine(),
+        "app.api.health.get_engine",
+        lambda: UnavailableEngine(),
     )
 
     with TestClient(app) as client:

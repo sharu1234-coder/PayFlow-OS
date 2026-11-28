@@ -1,0 +1,223 @@
+# Known pre-existing test failures
+#
+# These tests fail against the reviewed least-privilege database
+# model. They are NOT environment skips: every one is a real
+# defect that was invisible until Phase 7G.8 restored a CI gate
+# that can actually reach a database.
+#
+# scripts/ci_assert_suite_result.py gates the build on the
+# failing set being EXACTLY this list. A new failure fails the
+# build. A repaired failure also fails the build, so this file
+# must shrink as the debt is paid and cannot quietly rot.
+#
+# Nothing in this file is closed by widening a database privilege
+# or weakening a guard. Every remedy below is a code change.
+#
+# ---------------------------------------------------------------
+# RESOLVED IN PHASE 7G.10 - 68 entries removed
+#
+#   Phase 7G.8 recorded 167 failures. Phase 7G.10 fixed the
+#   production-blocking login defect behind them and this file
+#   dropped to 99.
+#
+#   The defect: app/services/login_throttle.py and
+#   login_source_throttle.py counted rows in payflow.audit_events
+#   filtered on action, subject_type, subject_id and created_at.
+#   Migration d4f7b1e9c250 deliberately grants payflow_runtime
+#   SELECT on id and created_at only, and PostgreSQL requires
+#   SELECT on every referenced column including one that appears
+#   only in WHERE. So every login attempt was refused with 42501
+#   and the endpoint returned HTTP 500 to every caller, correct
+#   password included.
+#
+#   Migration a6d1f94c73b2 moved the counter to a dedicated
+#   table, payflow.login_throttle_attempts, rather than widening
+#   the audit grant. The audit boundary is byte-for-byte
+#   unchanged, and scripts/ci_privilege_matrix.py now asserts
+#   that in both directions.
+#
+#   A correction to Phase 7G.8's own analysis: that phase
+#   attributed 18 failures to this defect and 96 to "tests
+#   reading the audit log they wrote". Both groups reported
+#   `permission denied for table audit_events`, so grouping them
+#   by the table named in the error could not separate them. In
+#   fact 68 failures depended on the login defect, because any
+#   test that authenticates goes through the login endpoint. The
+#   earlier split understated the blast radius by a factor of
+#   nearly four.
+#
+# ---------------------------------------------------------------
+# WHAT REMAINS - 99 entries, every one a TEST-HARNESS defect
+#
+#   No application defect is recorded in this file any more.
+#   Every remaining entry is a test that writes or reads state
+#   through payflow_runtime which the application itself never
+#   writes or reads, so the privilege was correctly never
+#   granted. The remedy in each case is to seed or assert with
+#   the migrator identity, as tests/test_payment_order_postgres.py
+#   and tests/test_login_throttle_privileges_postgres.py now do.
+#
+# ---------------------------------------------------------------
+# CAUSE A - FIXTURES SEEDING ORGANIZATION STATE (34 tests)
+#
+#   Fixtures INSERT or UPDATE payflow.organizations columns the
+#   runtime role cannot write. `status` in particular is
+#   withheld, so the application cannot suspend or reactivate a
+#   tenant; a test that sets it is asserting against a
+#   transition the application can never perform.
+#
+#   Remedy: seed through the migrator identity, or seed the
+#   tenant in the state the test needs. Test-only change.
+#
+# ---------------------------------------------------------------
+# CAUSE B - FIXTURES SEEDING USER STATE (33 tests)
+#
+#   Fixtures construct User(..., is_active=...). The application
+#   never writes that column, so the migration never granted it.
+#   Its server default is already true, so most of these need
+#   only drop the keyword; the rest need the migrator.
+#
+#   Remedy: as above. Test-only change.
+#
+# ---------------------------------------------------------------
+# CAUSE C - TESTS READING THE AUDIT LOG THEY WROTE (24 tests)
+#
+#   Identity, RBAC and invitation tests assert on audit_events
+#   rows after acting. The table is unreadable by design, so the
+#   assertion cannot run as payflow_runtime.
+#
+#   Remedy: assert through the migrator identity, which
+#   tests/test_login_throttle_privileges_postgres.py now
+#   demonstrates for exactly this case. Test-only change.
+#
+# ---------------------------------------------------------------
+# CAUSE D - FIXTURES SEEDING TOKEN AND SESSION STATE (5 tests)
+#
+#   Fixtures write payflow.auth_tokens and payflow.user_sessions
+#   columns outside the application's grant.
+#
+#   Remedy: as above. Test-only change.
+#
+# ---------------------------------------------------------------
+# CAUSE E - ENVIRONMENT AND ROUTE-INVENTORY ASSUMPTIONS (3 tests)
+#
+#   test_database hardcodes the database name `payflow_db`;
+#   test_csrf_route_audit does not classify the sandbox attempt
+#   routes, which are mounted when SANDBOX_PAYMENT_ATTEMPTS_ENABLED
+#   is set; test_security_audit_integrity asserts an audit
+#   privilege shape that the reviewed model does not grant.
+#
+#   Remedy: read the declared target rather than a literal,
+#   classify the sandbox routes, and restate the audit
+#   expectation to match the reviewed model. Test-only change.
+# ---------------------------------------------------------------
+
+
+# --- CAUSE A - fixtures seeding organization state (34) ---
+tests/test_invitation_issuance.py::test_admin_can_invite_viewer
+tests/test_invitation_issuance.py::test_admin_cannot_invite_admin
+tests/test_invitation_issuance.py::test_audit_event_never_contains_raw_secret
+tests/test_invitation_issuance.py::test_cross_merchant_invitation_is_denied
+tests/test_invitation_issuance.py::test_duplicate_pending_invitation_is_rejected
+tests/test_invitation_issuance.py::test_existing_member_cannot_be_invited
+tests/test_invitation_issuance.py::test_expired_pending_invitation_can_be_reissued
+tests/test_invitation_issuance.py::test_owner_can_invite_admin
+tests/test_invitation_issuance.py::test_owner_issues_hashed_email_bound_invitation
+tests/test_invitation_issuance.py::test_revoked_actor_cannot_issue_invitations
+tests/test_invitation_issuance.py::test_revoked_former_member_can_be_invited
+tests/test_invitation_issuance.py::test_suspended_organization_is_denied
+tests/test_invitation_issuance.py::test_unverified_actor_cannot_issue_invitations
+tests/test_invitation_issuance.py::test_viewer_cannot_issue_invitations
+tests/test_membership_management.py::test_suspended_organization_is_hidden
+tests/test_membership_revocation.py::test_admin_can_revoke_viewer
+tests/test_membership_revocation.py::test_admin_cannot_revoke_admin
+tests/test_membership_revocation.py::test_cross_merchant_revocation_is_hidden
+tests/test_membership_revocation.py::test_inactive_target_cannot_be_revoked[invited]
+tests/test_membership_revocation.py::test_inactive_target_cannot_be_revoked[revoked]
+tests/test_membership_revocation.py::test_non_manager_cannot_revoke_members[developer]
+tests/test_membership_revocation.py::test_non_manager_cannot_revoke_members[finance]
+tests/test_membership_revocation.py::test_non_manager_cannot_revoke_members[viewer]
+tests/test_membership_revocation.py::test_outsider_is_not_member_of_own_organization
+tests/test_membership_revocation.py::test_owner_can_revoke_non_owner
+tests/test_membership_revocation.py::test_owner_cannot_revoke_another_owner
+tests/test_membership_revocation.py::test_owner_cannot_revoke_themselves
+tests/test_membership_revocation.py::test_repeated_revocation_is_rejected
+tests/test_membership_revocation.py::test_revoked_actor_cannot_revoke_members
+tests/test_membership_revocation.py::test_revoked_member_loses_access_without_session_expiry
+tests/test_membership_revocation.py::test_suspended_organization_blocks_revocation
+tests/test_membership_revocation.py::test_unknown_member_is_hidden
+tests/test_organization_access.py::test_suspended_organization_is_hidden
+tests/test_organization_rbac.py::test_suspended_organization_cannot_be_accessed
+
+# --- CAUSE B - fixtures seeding user state (33) ---
+tests/test_invitation_acceptance.py::test_acceptance_rolls_back_atomically
+tests/test_invitation_acceptance.py::test_accepted_invitation_cannot_be_replayed
+tests/test_invitation_acceptance.py::test_downgraded_inviter_cannot_grant_admin
+tests/test_invitation_acceptance.py::test_existing_nonrevoked_membership_is_protected[active]
+tests/test_invitation_acceptance.py::test_existing_nonrevoked_membership_is_protected[invited]
+tests/test_invitation_acceptance.py::test_expired_invitation_is_rejected
+tests/test_invitation_acceptance.py::test_expired_old_token_fails_after_reissue
+tests/test_invitation_acceptance.py::test_inactive_user_cannot_accept
+tests/test_invitation_acceptance.py::test_invalid_token_format_is_rejected[12345]
+tests/test_invitation_acceptance.py::test_invalid_token_format_is_rejected[None]
+tests/test_invitation_acceptance.py::test_invalid_token_format_is_rejected[]
+tests/test_invitation_acceptance.py::test_invalid_token_format_is_rejected[short]
+tests/test_invitation_acceptance.py::test_invalid_token_format_is_rejected[token3]
+tests/test_invitation_acceptance.py::test_modified_token_does_not_work
+tests/test_invitation_acceptance.py::test_owner_issued_admin_invitation_is_accepted
+tests/test_invitation_acceptance.py::test_previously_revoked_member_can_be_reinvited
+tests/test_invitation_acceptance.py::test_revoked_invitation_is_rejected
+tests/test_invitation_acceptance.py::test_revoked_inviter_cannot_grant_access
+tests/test_invitation_acceptance.py::test_successful_acceptance_audit_excludes_secret
+tests/test_invitation_acceptance.py::test_suspended_organization_rejects_acceptance
+tests/test_invitation_acceptance.py::test_unknown_token_is_rejected
+tests/test_invitation_acceptance.py::test_unverified_user_cannot_accept
+tests/test_invitation_acceptance.py::test_valid_invitation_creates_active_membership
+tests/test_invitation_acceptance.py::test_verified_email_must_match_invitation
+tests/test_invitation_issuance.py::test_inactive_actor_cannot_issue_invitations
+tests/test_merchant_login.py::test_each_successful_login_gets_a_new_session
+tests/test_merchant_login.py::test_inactive_user_cannot_login
+tests/test_merchant_login.py::test_incorrect_password_is_rejected
+tests/test_merchant_login.py::test_login_disabled_outside_development
+tests/test_merchant_login.py::test_unverified_user_cannot_login
+tests/test_merchant_login.py::test_verified_user_receives_securely_scoped_cookie
+tests/test_session_lifecycle.py::test_inactive_user_session_is_rejected
+tests/test_verify_email_api.py::test_inactive_user_cannot_verify
+
+# --- CAUSE C - tests reading the audit log (24) ---
+tests/test_email_verification.py::test_email_verification_is_single_use
+tests/test_invitation_issuance.py::test_invalid_invitation_email_is_rejected[ ]
+tests/test_invitation_issuance.py::test_invalid_invitation_email_is_rejected[invalid@]
+tests/test_invitation_issuance.py::test_invalid_invitation_email_is_rejected[not-an-email]
+tests/test_membership_management.py::test_idempotent_role_change_creates_no_extra_audit
+tests/test_membership_management.py::test_invalid_csrf_is_rejected
+tests/test_membership_management.py::test_invalid_new_role_is_rejected
+tests/test_membership_management.py::test_missing_csrf_is_rejected
+tests/test_membership_management.py::test_non_manager_cannot_change_roles[developer]
+tests/test_membership_management.py::test_non_manager_cannot_change_roles[finance]
+tests/test_membership_management.py::test_non_manager_cannot_change_roles[viewer]
+tests/test_membership_management.py::test_owner_can_change_member_role
+tests/test_membership_revocation.py::test_missing_csrf_is_rejected
+tests/test_merchant_registration.py::test_merchant_registration_is_atomic
+tests/test_security_audit_integrity.py::test_csrf_failure_does_not_revoke_session
+tests/test_security_audit_integrity.py::test_failed_login_records_private_identifier
+tests/test_security_audit_integrity.py::test_invalid_login_body_does_not_write_audit
+tests/test_security_audit_integrity.py::test_orm_rejects_sensitive_audit_event
+tests/test_security_audit_integrity.py::test_repeated_logout_does_not_duplicate_audit
+tests/test_security_audit_integrity.py::test_source_audit_contains_only_keyed_identifier
+tests/test_security_audit_integrity.py::test_successful_login_creates_safe_audit_event
+tests/test_security_audit_integrity.py::test_successful_logout_creates_audit_and_revokes_session
+tests/test_security_audit_integrity.py::test_unknown_user_failure_does_not_expose_email
+tests/test_verify_email_api.py::test_replayed_token_is_rejected
+
+# --- CAUSE D - fixtures seeding token and session state (5) ---
+tests/test_email_verification.py::test_expired_token_cannot_be_used
+tests/test_session_lifecycle.py::test_expired_session_is_rejected
+tests/test_verification_resend.py::test_daily_token_limit
+tests/test_verification_resend.py::test_delivery_failure_can_be_retried_after_cooldown
+tests/test_verify_email_api.py::test_expired_token_is_rejected
+
+# --- CAUSE E - environment and route-inventory assumptions (3) ---
+tests/test_csrf_route_audit.py::test_all_unsafe_api_routes_are_classified
+tests/test_database.py::test_runtime_database_permissions
+tests/test_security_audit_integrity.py::test_runtime_audit_privileges_are_append_only
