@@ -141,6 +141,15 @@ CREDENTIAL_ISSUED = "credential.issued"
 CREDENTIAL_ROTATED = "credential.rotated"
 CREDENTIAL_REVOKED = "credential.revoked"
 
+# Refunds: money leaving. `requested` is recorded before any
+# provider is asked, so an abandoned or crashed refund still
+# leaves evidence that it was attempted; `denied` records a
+# refusal by policy, which is the one a merchant disputes.
+REFUND_REQUESTED = "refund.requested"
+REFUND_DENIED = "refund.denied"
+REFUND_SUCCEEDED = "refund.succeeded"
+REFUND_FAILED = "refund.failed"
+
 # Authorization and other security decisions.
 AUTHORIZATION_DENIED = "security.authorization_denied"
 
@@ -167,17 +176,23 @@ EVENT_TYPES = (
     CREDENTIAL_ISSUED,
     CREDENTIAL_ROTATED,
     CREDENTIAL_REVOKED,
+    REFUND_REQUESTED,
+    REFUND_DENIED,
+    REFUND_SUCCEEDED,
+    REFUND_FAILED,
     AUTHORIZATION_DENIED,
 )
 
 SUBJECT_PAYMENT_ORDER = "payment_order"
 SUBJECT_PAYMENT_ATTEMPT = "payment_attempt"
+SUBJECT_PAYMENT_REFUND = "payment_refund"
 SUBJECT_PROVIDER_EVENT = "provider_event"
 SUBJECT_ORGANIZATION = "organization"
 
 SUBJECT_TYPES = (
     SUBJECT_PAYMENT_ORDER,
     SUBJECT_PAYMENT_ATTEMPT,
+    SUBJECT_PAYMENT_REFUND,
     SUBJECT_PROVIDER_EVENT,
     SUBJECT_ORGANIZATION,
 )

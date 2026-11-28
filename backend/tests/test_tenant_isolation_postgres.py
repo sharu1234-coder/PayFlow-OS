@@ -88,6 +88,9 @@ PROTECTED_TABLES = (
     "payment_idempotency_records",
     "payment_orders",
     "payment_reference_registry",
+    # Phase 7G.17. The refund ledger takes the same policy as
+    # the rest of the payment graph.
+    "payment_refunds",
     "provider_accounts",
 )
 

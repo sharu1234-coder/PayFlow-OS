@@ -530,10 +530,25 @@ def test_the_matrix_pins_the_closed_reference_gap():
     b8f3d41c7a29 revoked that column, so the same check now
     pins the narrowed set, and an edit that restored the write
     fails CI rather than being mirrored by it.
+
+    Phase 7G.17 added `refunded_minor_units`, the stored running
+    total that makes over-refunding a constraint violation
+    rather than a race. That is a deliberate, reviewed grant, so
+    the pinned set grows by exactly one -- and the assertion
+    that matters is stated separately below, because it is the
+    reason this test exists and it must survive any future
+    addition.
     """
 
     assert matrix.RUNTIME_ATTEMPT_UPDATE == frozenset(
-        {"status"}
+        {"status", "refunded_minor_units"}
+    )
+
+    # The property, not the list. A provider reference is never
+    # writable, whatever else is.
+    assert (
+        "provider_payment_id"
+        not in matrix.RUNTIME_ATTEMPT_UPDATE
     )
 
     assert not hasattr(

@@ -344,15 +344,29 @@ provider's reported state.
 
 ## 6. Refunds
 
-Not implemented. A refund needs somewhere to live and there is
-nowhere: no refund table, no refund state column, and the
-ownership registry admits `sim_pay_` references only. The
-adapter contract has `create_refund` and the inbox accepts
-`refund.*` events, so the delivery is durable evidence — but
-applying one would be an unrecorded financial mutation.
+Implemented in Phase 7G.17. `payflow.payment_refunds` is the
+ledger; `POST /api/v1/merchant/payments/{payment_id}/refunds`
+is the contract, and
+`docs/MERCHANT_API_REFERENCE.md` §8 is the reference.
 
-The exact prerequisites are listed in
-`docs/security/PHASE_7G_15_IMPLEMENTATION_REPORT.md` §9.
+Four properties the contract rests on:
+
+- **The refundable balance is a stored, constrained quantity.**
+  `payment_attempts.refunded_minor_units` carries
+  `CHECK (refunded_minor_units <= amount_minor_units)`, so
+  over-refunding is a constraint violation rather than a race
+  between two concurrent requests.
+- **The provider reference is written once, at INSERT.** The
+  ownership registry still admits `sim_pay_` references only —
+  it was deliberately not widened. A refund carries its own
+  `sim_ref_` reference, globally unique, and no identity holds
+  `UPDATE` on it.
+- **A refund is not a payment reversed.** The attempt's status
+  never changes because a refund happened. Reconcile against
+  `refunded_minor_units`, not against a payment status.
+- **An unknown outcome holds the balance.** No refund row is
+  written and nothing is released, because the absence of a
+  provider record is not proof that money did not move.
 
 ## 7. What no response ever contains
 

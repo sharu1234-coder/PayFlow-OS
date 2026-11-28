@@ -29,6 +29,13 @@ class Settings(BaseSettings):
     # non-merchant transition paths reachable.
     payment_transitions_enabled: bool = False
 
+    # Refunds move money out. Off by default and switchable
+    # independently of payment initiation, so a merchant
+    # operations incident can stop refunds without stopping
+    # the ability to take payments. Enabling this grants no
+    # principal: a caller still needs `refunds.request`.
+    sandbox_refunds_enabled: bool = False
+
     # Provider credential encryption keys and the webhook
     # verifier's database URLs are deliberately NOT declared
     # here. They live on VerifierSettings in

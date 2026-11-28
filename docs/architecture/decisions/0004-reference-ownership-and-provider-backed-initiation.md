@@ -211,12 +211,23 @@ was `provider_payment_id`, and it is closed. The real remedy is
 a separate processor identity in a separate process, which
 requires a production environment to exist (G2).
 
-**Open.** Refunds are not implemented, and the five concrete
-prerequisites are listed in
-`docs/security/PHASE_7G_15_IMPLEMENTATION_REPORT.md` §9. The
-shortest of them is that the ownership registry admits
-`sim_pay_` references only, so a refund reference cannot be
-given the write-once ownership a payment now has.
+**Closed by Phase 7G.17.** Refunds are implemented. Four of the
+five prerequisites listed in
+`docs/security/PHASE_7G_15_IMPLEMENTATION_REPORT.md` §9 were
+built and the fifth was answered in policy; see
+`docs/security/PHASE_7G_17_IMPLEMENTATION_REPORT.md`.
+
+The prerequisite named here was **not** solved the way this note
+anticipated. The ownership registry still admits `sim_pay_`
+references only, and widening it was considered and rejected:
+its one-owner invariant is keyed on `owner_attempt_id`, and a
+refund is owned by a refund. A refund therefore carries its own
+`provider_refund_id` column with the same two properties the
+registry provides — global uniqueness, and write-once by trigger
+with no `UPDATE` granted to any identity — rather than borrowing
+the registry's. The decision recorded here is unchanged: a
+provider reference is written once, at `INSERT`, from a result
+the adapter returned.
 
 **Open.** There is no authenticated operator identity, so an
 unresolved provider outcome blocks one order indefinitely rather

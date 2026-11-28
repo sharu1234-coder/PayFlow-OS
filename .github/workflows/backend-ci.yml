@@ -282,6 +282,12 @@ jobs:
           # Phase 7G.16: the merchant journey from onboarding
           # through hosted checkout to payment status.
           PAYFLOW_CHECKOUT_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.17: the refund ledger. Money out.
+          PAYFLOW_REFUND_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Refunds are off by default and switchable
+          # independently of initiation, so CI turns them on
+          # explicitly rather than inheriting the default.
+          SANDBOX_REFUNDS_ENABLED: 'true'
           PAYFLOW_CREDENTIAL_PRIVILEGE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
           PAYFLOW_CREDENTIAL_SERVICE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
           # Phase 7G.14: credential envelope encryption.

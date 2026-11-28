@@ -439,6 +439,37 @@ def load_checkout_migration():
 checkout_migration = load_checkout_migration()
 
 
+def load_refund_migration():
+    """Phase 7G.17's widening of both audit CHECKs.
+
+    b4e8c2f71a05 is now the last migration to rewrite the
+    event-type constraint, taking it from twenty-three to
+    twenty-seven, and the first to rewrite the subject-type
+    constraint at all, taking it from four to five. The model
+    must agree with it.
+    """
+
+    path = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "b4e8c2f71a05_payment_refunds.py"
+    )
+
+    spec = importlib.util.spec_from_file_location(
+        "payment_refunds_migration",
+        path,
+    )
+
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    return module
+
+
+refund_migration = load_refund_migration()
+
+
 def test_every_vocabulary_is_closed_and_matches_the_migration():
     """The model agrees with the migration that owns each list.
 
@@ -450,10 +481,16 @@ def test_every_vocabulary_is_closed_and_matches_the_migration():
     """
 
     assert (
-        vocabulary.EVENT_TYPES == checkout_migration.EVENT_TYPES
+        vocabulary.EVENT_TYPES == refund_migration.EVENT_TYPES
     )
 
-    assert vocabulary.SUBJECT_TYPES == migration.SUBJECT_TYPES
+    # Subject types acquired a second author in Phase 7G.17.
+    assert (
+        vocabulary.SUBJECT_TYPES
+        == refund_migration.SUBJECT_TYPES
+    )
+
+    # These two still have exactly one author.
     assert vocabulary.ACTOR_TYPES == migration.ACTOR_TYPES
     assert vocabulary.OUTCOMES == migration.OUTCOMES
 
@@ -495,6 +532,63 @@ def test_the_widening_kept_every_original_event_type():
         checkout_migration.LEGACY_EVENT_TYPES
         == migration.EVENT_TYPES
     )
+
+
+def test_the_second_widening_kept_every_earlier_type():
+    """Phase 7G.17 added four types and removed none.
+
+    The same property the previous test asserts for the first
+    widening, asserted for the second, so the chain
+    17 -> 23 -> 27 has no gap in which a value could be dropped.
+    """
+
+    earlier = set(checkout_migration.EVENT_TYPES)
+    widened = set(refund_migration.EVENT_TYPES)
+
+    assert len(earlier) == 23
+    assert earlier <= widened
+    assert len(widened) == 27
+
+    assert widened - earlier == {
+        # Recorded before any provider is asked, so an
+        # abandoned or crashed refund still leaves evidence
+        # that it was attempted.
+        "refund.requested",
+        # A refusal by policy -- the one a merchant disputes.
+        "refund.denied",
+        "refund.succeeded",
+        "refund.failed",
+    }
+
+    # Its restated copy of the prior list matches what the prior
+    # migration actually wrote, so its downgrade restores the
+    # real thing rather than a guess.
+    assert (
+        refund_migration.LEGACY_EVENT_TYPES
+        == checkout_migration.EVENT_TYPES
+    )
+
+    assert (
+        refund_migration.LEGACY_SUBJECT_TYPES
+        == migration.SUBJECT_TYPES
+    )
+
+
+def test_the_refund_subject_type_exists():
+    """A refund audit row names a refund, not its attempt.
+
+    Phase 7G.17 is the first to widen the subject vocabulary.
+    Recording a refund against `payment_attempt` would have
+    avoided the migration, and would have made every refund
+    event ambiguous about which refund it described.
+    """
+
+    assert vocabulary.SUBJECT_PAYMENT_REFUND == "payment_refund"
+    assert (
+        vocabulary.SUBJECT_PAYMENT_REFUND
+        in vocabulary.SUBJECT_TYPES
+    )
+    assert len(vocabulary.SUBJECT_TYPES) == 5
 
 
 def test_the_required_event_coverage_exists():

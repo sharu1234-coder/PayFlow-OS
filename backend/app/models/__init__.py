@@ -47,6 +47,11 @@ from app.models.credentials import (
 # Immutable payment attempt transition history.
 from app.models.transitions import PaymentAttemptTransition
 
+# The refund ledger: money out. Its own module because a refund
+# is a distinct object with a distinct lifecycle, not another
+# shape of payment. See app/payments/refund_policy.py.
+from app.models.refunds import PaymentRefund
+
 # Login rate-limiter state. Deliberately separate from
 # audit_events, which stays append-only and unreadable.
 from app.models.login_throttle import LoginThrottleAttempt

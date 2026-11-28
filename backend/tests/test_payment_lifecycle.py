@@ -738,7 +738,16 @@ def test_no_module_updates_the_provider_reference_column():
             "provider_payment_id=" not in source.replace(" ", "")
             or "update" not in source.lower()
             or path.name
-            in ("payment_initiation.py", "provider_resolution.py")
+            in (
+                "payment_initiation.py",
+                "provider_resolution.py",
+                # Phase 7G.17. Reads the column to build a
+                # refund command and never writes it; proved by
+                # test_the_refund_service_never_writes_a_payment
+                # _reference, which is a narrower claim than this
+                # textual scan can make.
+                "refunds.py",
+            )
         ), path
 
 
@@ -858,10 +867,13 @@ def test_the_attempt_insert_columns_are_real_columns():
 
     assert set(payment_initiation.ATTEMPT_INSERT_COLUMNS) <= names
 
-    # created_at is the one column the database owns.
+    # Two columns the database owns rather than the
+    # initiation path: `created_at`, and -- since Phase 7G.17 --
+    # `refunded_minor_units`, which defaults to 0 and is only
+    # ever moved by the refund service.
     assert names - set(
         payment_initiation.ATTEMPT_INSERT_COLUMNS
-    ) == {"created_at"}
+    ) == {"created_at", "refunded_minor_units"}
 
 
 def test_the_registry_insert_columns_withhold_the_timestamps():
@@ -1429,21 +1441,56 @@ def test_the_provider_account_is_not_the_endpoint_table():
 # ---------------------------------------------------------------
 
 
-def test_no_refund_can_be_recorded_in_this_build():
-    """Item 10 of the phase, as a measurement rather than prose.
+def test_a_refund_now_has_somewhere_to_live():
+    """What Phase 7G.15 recorded as a prerequisite, now built.
 
-    A refund needs somewhere to live. There is no refund table,
-    no refund state column and no registry shape for a refund
-    reference -- the registry CHECK admits `sim_pay_` only. So a
-    refund would be an unrecorded financial mutation, and the
-    answer is the prerequisite rather than the feature.
+    This test used to assert that NO table contained "refund",
+    because a refund without a ledger would have been an
+    unrecorded financial mutation. Phase 7G.17 built the ledger,
+    so the assertion becomes its positive form: the table exists,
+    and it exists with the properties that make a recorded
+    refund trustworthy rather than merely stored.
     """
 
     from app.core.model_base import Base
 
+    import app.models  # noqa: F401
+
     tables = set(Base.metadata.tables)
 
-    assert not any("refund" in name for name in tables)
+    assert "payflow.payment_refunds" in tables
+
+    table = Base.metadata.tables["payflow.payment_refunds"]
+
+    # The attempt it refunds, tenant-qualified so it cannot
+    # name another tenant's payment.
+    assert "attempt_id" in table.columns
+    assert "organization_id" in table.columns
+
+    # Its own reference column, nullable because the provider
+    # mints it in response to the request.
+    assert table.columns["provider_refund_id"].nullable
+
+    # And the stored running total that makes over-refunding a
+    # constraint violation rather than a race.
+    attempts = Base.metadata.tables["payflow.payment_attempts"]
+
+    assert "refunded_minor_units" in attempts.columns
+    assert not attempts.columns[
+        "refunded_minor_units"
+    ].nullable
+
+
+def test_the_registry_still_refuses_a_refund_reference():
+    """The prerequisite that was NOT solved by widening.
+
+    Phase 7G.15 recorded that the payment reference registry
+    admits `^sim_pay_...` only and so could not hold a refund
+    reference. Widening it was considered and rejected -- see
+    the refund migration's docstring for the three reasons -- so
+    this half of the original assertion stands unchanged, and
+    must keep standing.
+    """
 
     migration = ownership_migration()
 
@@ -1451,8 +1498,70 @@ def test_no_refund_can_be_recorded_in_this_build():
     assert "sim_ref_" not in migration.REFERENCE_PATTERN
 
 
-def test_no_service_performs_a_refund():
+def test_only_the_refund_service_performs_a_refund():
+    """One service may ask a provider for a refund. One.
+
+    This test used to refuse `create_refund` in every service,
+    because none was allowed to perform one. Now exactly one is,
+    and the property worth holding is that the list has one
+    entry: a second service calling it would be a second,
+    unreviewed path to moving money out.
+    """
+
+    permitted = {"refunds.py"}
+
+    callers = set()
+
     for path in sorted((APP / "services").rglob("*.py")):
         source = inspection.code_without_prose(path)
 
-        assert "create_refund" not in source, path
+        if "create_refund" in source:
+            callers.add(path.name)
+
+    assert callers == permitted, sorted(callers)
+
+
+def test_the_refund_service_calls_the_provider_through_the_adapter(
+):
+    """Never a raw delegate, and never with a caller's reference.
+
+    `AuthenticatedProvider.create_refund` re-checks that the
+    command names the bound organization. Reaching the sandbox
+    adapter directly would skip that check.
+    """
+
+    source = inspection.code_without_prose(
+        APP / "services" / "refunds.py"
+    )
+
+    assert "resolve_payment_provider" in source
+    assert "provider.create_refund(" in source
+    assert "provider.reconcile_refund(" in source
+
+    # No direct registry or simulator access.
+    assert "SandboxProvider" not in source
+    assert "ensure_sandbox" not in source
+
+
+def test_the_refund_service_never_writes_a_payment_reference():
+    """It reads `provider_payment_id` to build a command.
+
+    Reading it is the whole point -- a refund has to name the
+    payment it reverses. Writing it is what Phase 7G.15 made
+    impossible, and this asserts the file does not, which is why
+    it may appear in the allowlist above.
+    """
+
+    source = inspection.code_without_prose(
+        APP / "services" / "refunds.py"
+    )
+
+    squashed = source.replace(" ", "").replace("\n", "")
+
+    # No assignment to the column, in SQL or in a values dict.
+    assert "provider_payment_id=:" not in squashed
+    assert '"provider_payment_id":' not in squashed
+    assert "SETprovider_payment_id" not in squashed
+
+    # And no INSERT into payment_attempts at all.
+    assert "INSERTINTOpayflow.payment_attempts" not in squashed

@@ -66,6 +66,7 @@ database error or an internal identifier.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
 from fastapi import (
     APIRouter,
@@ -92,7 +93,19 @@ from app.payments.checkout_policy import (
     MAX_RETURN_URL_CHARS,
     MIN_LIFETIME_MINUTES,
 )
-from app.models.payments import PaymentOrder
+from app.models.payments import PaymentAttempt, PaymentOrder
+from app.payments.refund_policy import (
+    RefundRefused,
+    derive_refund_posture,
+    refundable_balance,
+)
+from app.services.refunds import (
+    RefundConflict,
+    RefundUnresolved,
+    RefundsUnavailable,
+    read_refund,
+    request_refund,
+)
 from app.payments.contracts import (
     MAX_MINOR_UNITS,
     CreatePaymentCommand,
@@ -154,6 +167,49 @@ CODES = {
     ),
     "invalid_request": "The request was rejected.",
     "unavailable": "The service is temporarily unavailable.",
+    # Refunds. Phase 7G.17.
+    "refund_not_found": "No refund with that identifier.",
+    "attempt_not_refundable": (
+        "This payment cannot be refunded. Only a succeeded "
+        "payment can be, and only while some of it remains "
+        "unrefunded."
+    ),
+    "currency_mismatch": (
+        "The refund currency must match the payment currency."
+    ),
+    "amount_not_positive": (
+        "A refund amount must be greater than zero."
+    ),
+    "amount_below_minimum": (
+        "A refund must be at least 100 minor units, unless it "
+        "is for the whole remaining balance."
+    ),
+    "amount_exceeds_refundable": (
+        "This refund would exceed the amount still refundable "
+        "on this payment. See refundable_minor_units."
+    ),
+    "refund_limit_reached": (
+        "This payment has reached the maximum number of "
+        "refunds."
+    ),
+    "refund_in_progress": (
+        "Another refund for this payment is still in flight. "
+        "Retry with the same Idempotency-Key once it settles."
+    ),
+    "refund_balance_moved": (
+        "Another refund changed this payment's refundable "
+        "balance. Re-read the payment and try again."
+    ),
+    "refund_requires_reconciliation": (
+        "A previous refund for this payment has an unknown "
+        "outcome and is being held deliberately. No further "
+        "refund will be accepted until it is resolved."
+    ),
+    "refund_unresolved": (
+        "The provider did not confirm this refund. It may or "
+        "may not have been made; the balance is held and the "
+        "refund will be reconciled. Do not retry with a new key."
+    ),
 }
 
 
@@ -332,6 +388,91 @@ class CheckoutDetailResponse(BaseModel):
     payment_id: uuid.UUID | None
     created_via: str
     return_url: str | None
+
+
+class RefundRequest(BaseModel):
+    """The body of a refund request. Note what is absent.
+
+    No `payment_id`: the payment is named in the PATH, because a
+    refund is a subresource of the payment it reverses. That is
+    better REST shape AND it keeps
+    `test_no_merchant_api_request_model_accepts_a_financial_fact`
+    true -- no request model in this module names a payment, an
+    attempt, a provider reference or a status. A caller that
+    could state a status could state success.
+
+    `amount_minor_units` IS here, and that is not an exception:
+    a refund amount is a new instruction, not a restatement of
+    something the ledger already holds. `CreateOrderRequest`
+    states an amount for the same reason.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    amount_minor_units: int = Field(
+        gt=0,
+        le=10_000_000_000,
+        description=(
+            "How much to refund, in the payment's own minor "
+            "units. Must not exceed refundable_minor_units."
+        ),
+    )
+
+    currency: str = Field(
+        min_length=3,
+        max_length=3,
+        pattern=r"^[A-Z]{3}$",
+        description=(
+            "Must equal the payment's currency. Stated rather "
+            "than inferred so a mismatch is an error instead of "
+            "a silent conversion."
+        ),
+    )
+
+    reason: str = Field(
+        description=(
+            "Why you are refunding. One of: "
+            "requested_by_customer, duplicate, fraudulent, "
+            "order_cancelled, service_not_delivered, other."
+        ),
+    )
+
+
+class RefundResponse(BaseModel):
+    id: uuid.UUID
+    payment_id: uuid.UUID
+    order_id: uuid.UUID
+    status: str = Field(
+        description="pending, succeeded or failed."
+    )
+    amount_minor_units: int
+    currency: str
+    reason: str
+    failure_code: str | None = Field(
+        default=None,
+        description="Set only when status is failed.",
+    )
+    provider_refund_id: str | None = Field(
+        default=None,
+        description=(
+            "The provider's own reference, once it has one. "
+            "Null on a refund the provider refused outright."
+        ),
+    )
+    refunded_minor_units: int = Field(
+        description=(
+            "The payment's total refunded or in flight, after "
+            "this refund."
+        )
+    )
+    refundable_minor_units: int = Field(
+        description="What is still refundable on this payment."
+    )
+    refund_posture: str = Field(
+        description="none, partial or full."
+    )
+    created_at: datetime
+    completed_at: datetime | None = None
 
 
 class AccountResponse(BaseModel):
@@ -987,4 +1128,234 @@ def read_checkout_api(
         payment_id=summary.attempt_id,
         created_via=summary.created_via,
         return_url=summary.return_url,
+    )
+
+
+def _refund_response(
+    receipt,
+    *,
+    reason: str,
+    created_at,
+    completed_at,
+) -> RefundResponse:
+    return RefundResponse(
+        id=receipt.refund_id,
+        payment_id=receipt.attempt_id,
+        order_id=receipt.order_id,
+        status=receipt.status,
+        amount_minor_units=receipt.amount_minor_units,
+        currency=receipt.currency,
+        reason=reason,
+        failure_code=receipt.failure_code,
+        provider_refund_id=receipt.provider_refund_id,
+        refunded_minor_units=receipt.refunded_minor_units,
+        refundable_minor_units=receipt.refundable_minor_units,
+        refund_posture=receipt.posture.value,
+        created_at=created_at,
+        completed_at=completed_at,
+    )
+
+
+@router.post(
+    "/payments/{payment_id}/refunds",
+    response_model=RefundResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Refund part or all of a payment",
+    responses={
+        status.HTTP_200_OK: {
+            "model": RefundResponse,
+            "description": "Idempotent replay of an earlier call",
+        },
+        status.HTTP_409_CONFLICT: {
+            "description": (
+                "Not refundable, over the balance, a key reused "
+                "for a different request, or another refund in "
+                "flight"
+            )
+        },
+        status.HTTP_503_SERVICE_UNAVAILABLE: {
+            "description": (
+                "Refunds are not enabled, or the provider "
+                "outcome is unknown and is being held"
+            )
+        },
+    },
+)
+def create_refund_api(
+    payment_id: uuid.UUID,
+    payload: RefundRequest,
+    response: Response,
+    idempotency_key: str = Header(
+        ...,
+        alias="Idempotency-Key",
+        min_length=10,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9_-]{10,128}$",
+        description=(
+            "Required. Retrying with the same key and the same "
+            "body returns the original refund instead of making "
+            "a second one. A key reused with a DIFFERENT body is "
+            "a conflict, not a replay."
+        ),
+    ),
+    principal: MerchantApiPrincipal = Depends(
+        require_api_scope("refunds.request")
+    ),
+    db: Session = Depends(get_db),
+) -> RefundResponse:
+    """Refund a captured payment, idempotently.
+
+    The amount is stated by you and checked against the stored
+    payment; the currency must match. The payment's refundable
+    balance is reserved before the provider is asked, so two
+    concurrent refunds cannot both spend the same money, and the
+    reservation is released if the provider refuses.
+
+    **On an unknown outcome this returns 503 and the balance
+    stays held.** That is deliberate. The absence of a provider
+    record is not proof that money did not move, so the refund is
+    reconciled rather than retried. Do not resend with a new key:
+    resending with the SAME key is safe and will return the
+    original outcome once it is known.
+    """
+
+    _no_store(response)
+
+    try:
+        receipt = request_refund(
+            db,
+            principal=principal,
+            organization_id=principal.organization_id,
+            attempt_id=payment_id,
+            amount_minor_units=payload.amount_minor_units,
+            currency=payload.currency,
+            reason=payload.reason,
+            idempotency_key=idempotency_key,
+        )
+
+    except RefundsUnavailable:
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except RefundUnresolved:
+        raise _fail(
+            "refund_unresolved",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except RefundRefused as refused:
+        # The policy's own stable codes, published unchanged.
+        raise _fail(
+            refused.refusal.value,
+            status.HTTP_409_CONFLICT,
+        ) from None
+
+    except RefundConflict as conflict:
+        code = (
+            conflict.code
+            if conflict.code in CODES
+            else "invalid_request"
+        )
+
+        raise _fail(
+            code, status.HTTP_409_CONFLICT
+        ) from None
+
+    except SQLAlchemyError:
+        db.rollback()
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    if receipt.replayed:
+        response.status_code = status.HTTP_200_OK
+
+    # No read-back. `request_refund` commits, and `bind_tenant`
+    # is scoped to the transaction, so a read here would run
+    # with no tenant bound and row-level security would answer
+    # nothing. The receipt carries everything this response
+    # needs for that reason.
+    return _refund_response(
+        receipt,
+        reason=payload.reason,
+        created_at=receipt.created_at,
+        completed_at=receipt.completed_at,
+    )
+
+
+@router.get(
+    "/refunds/{refund_id}",
+    response_model=RefundResponse,
+    summary="Read one refund",
+    responses={
+        status.HTTP_404_NOT_FOUND: {
+            "description": "No such refund in this account"
+        },
+    },
+)
+def read_refund_api(
+    refund_id: uuid.UUID,
+    response: Response,
+    principal: MerchantApiPrincipal = Depends(
+        require_api_scope("payments.read")
+    ),
+    db: Session = Depends(get_db),
+) -> RefundResponse:
+    """Read a refund this account made.
+
+    A refund belonging to another account answers 404, not 403:
+    a refusal must not confirm that an identifier exists.
+    """
+
+    _no_store(response)
+
+    # No `bind_tenant` here. A route binding a tenant context is
+    # exactly what `test_only_the_approved_modules_bind_a_tenant
+    # _context` exists to prevent: binding belongs to a service
+    # that has established the tenant from server-side state, and
+    # `read_refund` does it.
+    row = read_refund(
+        db,
+        organization_id=principal.organization_id,
+        refund_id=refund_id,
+    )
+
+    if row is None:
+        raise _fail(
+            "refund_not_found", status.HTTP_404_NOT_FOUND
+        )
+
+    captured = db.execute(
+        select(PaymentAttempt.amount_minor_units,
+               PaymentAttempt.refunded_minor_units).where(
+            PaymentAttempt.organization_id
+            == principal.organization_id,
+            PaymentAttempt.id == row["attempt_id"],
+        )
+    ).one()
+
+    return RefundResponse(
+        id=row["id"],
+        payment_id=row["attempt_id"],
+        order_id=row["order_id"],
+        status=row["status"],
+        amount_minor_units=row["amount_minor_units"],
+        currency=row["currency"],
+        reason=row["reason"],
+        failure_code=row["failure_code"],
+        provider_refund_id=row["provider_refund_id"],
+        refunded_minor_units=captured.refunded_minor_units,
+        refundable_minor_units=refundable_balance(
+            captured_minor_units=captured.amount_minor_units,
+            refunded_minor_units=captured.refunded_minor_units,
+        ),
+        refund_posture=derive_refund_posture(
+            captured_minor_units=captured.amount_minor_units,
+            refunded_minor_units=captured.refunded_minor_units,
+        ).value,
+        created_at=row["created_at"],
+        completed_at=row["completed_at"],
     )

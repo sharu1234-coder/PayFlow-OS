@@ -49,6 +49,8 @@ INGESTOR = "payflow_webhook_ingestor"
 CREDENTIALS = f"{SCHEMA}.provider_webhook_credentials"
 ENDPOINTS = f"{SCHEMA}.provider_webhook_endpoints"
 CHECKOUTS = f"{SCHEMA}.checkout_sessions"
+
+REFUNDS = f"{SCHEMA}.payment_refunds"
 INBOX = f"{SCHEMA}.provider_event_inbox"
 ATTEMPTS = f"{SCHEMA}.payment_attempts"
 AUDIT = f"{SCHEMA}.audit_events"
@@ -76,7 +78,16 @@ COLUMN_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "REFERENCES")
 # refused. Migration b8f3d41c7a29 revoked the reference column,
 # so the detector is inverted -- a future edit that restored the
 # write fails this gate rather than being mirrored by it.
-RUNTIME_ATTEMPT_UPDATE = frozenset({"status"})
+# Phase 7G.17 added the second member. `refunded_minor_units`
+# is the stored running total that makes over-refunding a
+# constraint violation rather than a race; the runtime has to be
+# able to move it. Still an EXACT set, so a third column fails
+# here -- which is what happened when this grant first landed,
+# and is the gate working.
+RUNTIME_ATTEMPT_UPDATE = frozenset({
+    "status",
+    "refunded_minor_units",
+})
 
 # Phase 7G.16. The exact columns the runtime may change on a
 # checkout session. `expires_at` is deliberately absent: a
@@ -84,6 +95,43 @@ RUNTIME_ATTEMPT_UPDATE = frozenset({"status"})
 # expiry meaningless, and re-opening a closed window is not
 # an application operation -- the merchant creates a new
 # session, which is cheap and visibly a new object.
+#: Phase 7G.17. How a refund resolved, and nothing else.
+#:
+#: `provider_refund_id` is deliberately absent. Phase 7G.15
+#: established that no identity holds UPDATE on a provider
+#: reference; a refund reference is held to the same rule, which
+#: is why a refund row is written after the provider call with
+#: the reference already in it.
+RUNTIME_REFUND_UPDATE = frozenset({
+    "status",
+    "completed_at",
+    "failure_code",
+})
+
+#: The seventeen columns `app/services/refunds.py` emits. All of
+#: them: a refund the provider has already resolved must arrive
+#: complete, because the completion CHECK is evaluated per
+#: statement.
+RUNTIME_REFUND_INSERT = frozenset({
+    "id",
+    "organization_id",
+    "attempt_id",
+    "order_id",
+    "amount_minor_units",
+    "currency",
+    "status",
+    "provider_code",
+    "provider_refund_id",
+    "idempotency_key",
+    "reason",
+    "requested_via",
+    "requested_by_user_id",
+    "requested_by_key_identifier",
+    "created_at",
+    "completed_at",
+    "failure_code",
+})
+
 RUNTIME_CHECKOUT_UPDATE = frozenset({
     "status",
     "completed_at",
@@ -829,7 +877,7 @@ def assert_runtime(conn, measured) -> None:
 
     check(
         "runtime's payment_attempts UPDATE is exactly "
-        "{status} (7G.7 G16 closed)",
+        "{status, refunded_minor_units} (7G.7 G16 closed)",
         measured_update == RUNTIME_ATTEMPT_UPDATE,
         str(sorted(measured_update)),
     )
@@ -1804,6 +1852,307 @@ def assert_tenant_row_level_security(conn) -> None:
         )
 
 
+def assert_payment_refunds(conn, measured) -> None:
+    """The refund boundary. Money out. Phase 7G.17.
+
+    Measured against the live catalog, not read from the
+    migration, so a hand-applied grant in a deployment fails the
+    build.
+    """
+
+    update_columns = columns_with(
+        conn,
+        role=RUNTIME,
+        table=REFUNDS,
+        privilege="UPDATE",
+    )
+
+    check(
+        "runtime refund UPDATE is exactly status, completed_at "
+        "and failure_code",
+        update_columns == RUNTIME_REFUND_UPDATE,
+        str(sorted(update_columns)),
+    )
+
+    # The inverted detector, and the most important line in this
+    # function. A refund whose reference could be changed is a
+    # refund that can be re-attributed to a different provider
+    # record; one whose amount could be changed is not a ledger.
+    for withheld in (
+        "provider_refund_id",
+        "amount_minor_units",
+        "attempt_id",
+        "order_id",
+        "organization_id",
+        "currency",
+        "idempotency_key",
+        "reason",
+        "requested_via",
+        "requested_by_user_id",
+        "requested_by_key_identifier",
+        "created_at",
+        "provider_code",
+    ):
+        check(
+            f"runtime cannot UPDATE refund {withheld}",
+            withheld not in update_columns,
+        )
+
+    insert_columns = columns_with(
+        conn,
+        role=RUNTIME,
+        table=REFUNDS,
+        privilege="INSERT",
+    )
+
+    check(
+        "runtime refund INSERT is exactly the seventeen columns "
+        "the service emits",
+        insert_columns == RUNTIME_REFUND_INSERT,
+        str(sorted(insert_columns ^ RUNTIME_REFUND_INSERT)),
+    )
+
+    # The reference arrives by INSERT and by no other route.
+    check(
+        "the refund reference is insertable",
+        "provider_refund_id" in insert_columns,
+    )
+
+    for privilege in (
+        "DELETE",
+        "TRUNCATE",
+        "TRIGGER",
+        "REFERENCES",
+    ):
+        check(
+            f"runtime holds no {privilege} on payment_refunds",
+            not table_privileges(
+                conn,
+                role=RUNTIME,
+                table=REFUNDS,
+            )[privilege],
+        )
+
+    for role in (VERIFIER, INGESTOR):
+        held = {
+            privilege
+            for privilege, granted in table_privileges(
+                conn,
+                role=role,
+                table=REFUNDS,
+            ).items()
+            if granted
+        }
+
+        check(
+            f"{role} holds nothing on payment_refunds",
+            not held,
+            str(sorted(held)),
+        )
+
+    # Row-level security. Unlike checkout_sessions, refunds ARE
+    # covered: the exclusion there was specific to a table whose
+    # token establishes the tenant.
+    enabled = conn.execute(
+        """
+        SELECT c.relrowsecurity
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = %s AND c.relname = %s
+        """,
+        (SCHEMA, "payment_refunds"),
+    ).fetchone()
+
+    check(
+        "payment_refunds has row-level security enabled",
+        enabled is not None and enabled[0] is True,
+        str(enabled),
+    )
+
+    policies = conn.execute(
+        """
+        SELECT policyname, roles::text, qual, with_check
+        FROM pg_policies
+        WHERE schemaname = %s AND tablename = %s
+        """,
+        (SCHEMA, "payment_refunds"),
+    ).fetchall()
+
+    check(
+        "payment_refunds carries exactly one policy",
+        len(policies) == 1,
+        str(policies),
+    )
+
+    if len(policies) == 1:
+        name, roles, qual, with_check = policies[0]
+
+        check(
+            "the refund policy is the shared tenant_scope",
+            name == "tenant_scope",
+            str(name),
+        )
+        # A role list would mean an identity added later got
+        # unrestricted access with no review.
+        check(
+            "the refund policy binds PUBLIC, not a role list",
+            roles in ("{public}", "{-}"),
+            str(roles),
+        )
+        check(
+            "the refund policy reads payflow.tenant_id on both "
+            "halves",
+            "payflow.tenant_id" in (qual or "")
+            and "payflow.tenant_id" in (with_check or ""),
+            f"{qual} / {with_check}",
+        )
+
+    # The immutability trigger, and that nobody may call its
+    # function directly.
+    triggers = conn.execute(
+        """
+        SELECT t.tgname, p.proname
+        FROM pg_trigger t
+        JOIN pg_class c ON c.oid = t.tgrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_proc p ON p.oid = t.tgfoid
+        WHERE n.nspname = %s AND c.relname = %s
+          AND NOT t.tgisinternal
+        """,
+        (SCHEMA, "payment_refunds"),
+    ).fetchall()
+
+    check(
+        "payment_refunds carries the immutability trigger",
+        len(triggers) == 1
+        and triggers[0][1] == "assert_refund_immutability",
+        str(triggers),
+    )
+
+    acl_row = conn.execute(
+        """
+        SELECT p.proacl::text
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = %s AND p.proname = %s
+        """,
+        (SCHEMA, "assert_refund_immutability"),
+    ).fetchone()
+
+    acl = None if acl_row is None else acl_row[0]
+
+    entries = (
+        [] if acl is None else acl.strip("{}").split(",")
+    )
+
+    # A PUBLIC grant is an entry with an EMPTY grantee, so it
+    # reads "=X/owner". Testing for "=X/" alone would match the
+    # owner's own entry and always pass.
+    check(
+        "nobody but the owner may EXECUTE the refund trigger "
+        "function",
+        not any(
+            entry.startswith("=")
+            or entry.startswith(f"{RUNTIME}=")
+            for entry in entries
+        ),
+        str(acl),
+    )
+
+    # The one additive grant on an existing table.
+    attempt_update = columns_with(
+        conn,
+        role=RUNTIME,
+        table=ATTEMPTS,
+        privilege="UPDATE",
+    )
+
+    check(
+        "runtime may move the attempt refunded total",
+        "refunded_minor_units" in attempt_update,
+        str(sorted(attempt_update)),
+    )
+
+    # And it widened nothing else.
+    for withheld in (
+        "amount_minor_units",
+        "provider_payment_id",
+        "organization_id",
+        "order_id",
+        "currency",
+        "attempt_number",
+        "created_at",
+    ):
+        check(
+            f"runtime still cannot UPDATE attempt {withheld}",
+            withheld not in attempt_update,
+        )
+
+    # The structural over-refund guard itself. Application logic
+    # can be wrong; this cannot.
+    guard_row = conn.execute(
+        """
+        SELECT pg_get_constraintdef(c.oid)
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = %s
+          AND t.relname = 'payment_attempts'
+          AND c.conname = %s
+        """,
+        (
+            SCHEMA,
+            "ck_payment_attempts_refunded_within_amount",
+        ),
+    ).fetchone()
+
+    guard = None if guard_row is None else guard_row[0]
+
+    check(
+        "the over-refund CHECK bounds the total by the captured "
+        "amount",
+        guard is not None
+        and "refunded_minor_units <= amount_minor_units" in guard,
+        str(guard),
+    )
+
+    # Fifteen CHECKs, named as declared. The first run of this
+    # migration created all of them with a doubled prefix and
+    # three truncated to an unpredictable hash; a count passed,
+    # so this compares the shape of the names too.
+    refund_checks = {
+        row[0]
+        for row in conn.execute(
+            """
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = %s
+              AND t.relname = 'payment_refunds'
+              AND c.contype = 'c'
+            """,
+            (SCHEMA,),
+        ).fetchall()
+    }
+
+    check(
+        "payment_refunds carries fifteen CHECK constraints",
+        len(refund_checks) == 15,
+        str(len(refund_checks)),
+    )
+
+    check(
+        "no refund CHECK name is doubled or hash-truncated",
+        all(
+            name.count("ck_payment_refunds") == 1
+            and len(name) <= 63
+            for name in refund_checks
+        ),
+        str(sorted(refund_checks)),
+    )
+
+
 def assert_checkout_sessions(conn, measured) -> None:
     """The hosted checkout boundary. Phase 7G.16.
 
@@ -2086,6 +2435,8 @@ def main() -> int:
         assert_reference_ownership(conn, measured)
         print("--- hosted checkout ---")
         assert_checkout_sessions(conn, measured)
+        print("--- refunds ---")
+        assert_payment_refunds(conn, measured)
 
         print("--- shared ---")
         assert_shared(conn, measured)

@@ -775,6 +775,141 @@ def control_checkout_session_boundary(matrix_path) -> None:
         )
 
 
+REFUNDS = f"{SCHEMA}.payment_refunds"
+
+
+def control_refund_boundary(matrix_path) -> None:
+    """Break the refund boundary five ways, on purpose.
+
+    Phase 7G.17 gave the merchant runtime column UPDATE on
+    exactly three columns of `payment_refunds`, INSERT-only
+    access to the provider reference, one additive column grant
+    on `payment_attempts`, and nothing destructive. Both webhook
+    identities got nothing at all.
+
+    The first control is the one that matters most. A refund
+    whose `provider_refund_id` could be updated is a refund that
+    can be re-attributed to a different provider record after
+    the fact, which is precisely the attack the payment
+    reference registry was built to prevent -- so the gate must
+    refuse it even though the immutability trigger would also
+    refuse the write.
+    """
+
+    forbidden = (
+        (
+            "11a. the matrix detects a refund whose provider "
+            "reference could be re-attributed",
+            f"GRANT UPDATE (provider_refund_id) ON TABLE "
+            f"{REFUNDS} TO {RUNTIME}",
+            f"REVOKE UPDATE (provider_refund_id) ON TABLE "
+            f"{REFUNDS} FROM {RUNTIME}",
+            "cannot UPDATE refund provider_refund_id",
+        ),
+        (
+            "11b. the matrix detects a refund whose amount "
+            "could be edited after the fact",
+            f"GRANT UPDATE (amount_minor_units) ON TABLE "
+            f"{REFUNDS} TO {RUNTIME}",
+            f"REVOKE UPDATE (amount_minor_units) ON TABLE "
+            f"{REFUNDS} FROM {RUNTIME}",
+            "cannot UPDATE refund amount_minor_units",
+        ),
+        (
+            "11c. the matrix detects refund evidence that "
+            "could be erased",
+            f"GRANT DELETE ON TABLE {REFUNDS} TO {RUNTIME}",
+            f"REVOKE DELETE ON TABLE {REFUNDS} FROM {RUNTIME}",
+            "holds no DELETE on payment_refunds",
+        ),
+        (
+            "11d. the matrix detects the verifier identity "
+            "reaching a merchant's refunds",
+            f"GRANT SELECT ON TABLE {REFUNDS} TO {VERIFIER}",
+            f"REVOKE SELECT ON TABLE {REFUNDS} FROM {VERIFIER}",
+            "holds nothing on payment_refunds",
+        ),
+        (
+            "11e. the matrix detects a captured amount that "
+            "could be raised to allow a larger refund",
+            f"GRANT UPDATE (amount_minor_units) ON TABLE "
+            f"{ATTEMPTS} TO {RUNTIME}",
+            f"REVOKE UPDATE (amount_minor_units) ON TABLE "
+            f"{ATTEMPTS} FROM {RUNTIME}",
+            "cannot UPDATE attempt amount_minor_units",
+        ),
+    )
+
+    for index, (label, grant, revoke, needle) in enumerate(
+        forbidden
+    ):
+        widened = (
+            matrix_path.parent / f"widened-refund-{index}.json"
+        )
+
+        applied = False
+
+        try:
+            with superuser_connection() as conn:
+                conn.execute(grant)
+                applied = True
+
+            print(f"[INFO] applied on purpose: {grant}")
+
+            expect_refusal(
+                label,
+                [
+                    PYTHON,
+                    "scripts/ci_privilege_matrix.py",
+                    str(widened),
+                ],
+                script_environment(),
+                cwd=REPOSITORY,
+                needle=needle,
+            )
+        finally:
+            if applied:
+                with superuser_connection() as conn:
+                    conn.execute(revoke)
+
+                print("[INFO] revoked the deliberate grant")
+
+    restored = (
+        matrix_path.parent / "restored-refund-matrix.json"
+    )
+
+    completed = subprocess.run(
+        [
+            PYTHON,
+            "scripts/ci_privilege_matrix.py",
+            str(restored),
+        ],
+        env=script_environment(),
+        cwd=str(REPOSITORY),
+        capture_output=True,
+        text=True,
+    )
+
+    record(
+        "11f. the matrix passes again after all five revokes",
+        completed.returncode == 0,
+        f"exit {completed.returncode}",
+    )
+
+    if matrix_path.exists() and restored.exists():
+        record(
+            "11g. the restored matrix equals the original",
+            matrix_path.read_text(encoding="utf-8")
+            == restored.read_text(encoding="utf-8"),
+        )
+    else:
+        record(
+            "11g. the restored matrix equals the original",
+            False,
+            "a matrix file is missing",
+        )
+
+
 def control_reference_ownership_boundary(matrix_path) -> None:
     """Break the ownership boundary four ways, on purpose.
 
@@ -918,6 +1053,7 @@ def main() -> int:
     control_credential_envelope_boundary(matrix_path)
     control_reference_ownership_boundary(matrix_path)
     control_checkout_session_boundary(matrix_path)
+    control_refund_boundary(matrix_path)
 
     failed = [
         entry["control"]

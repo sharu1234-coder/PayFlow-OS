@@ -96,6 +96,23 @@ def checkout_migration():
     )
 
 
+def stage_four():
+    """Phase 7G.17's refund ledger.
+
+    Covered, unlike `checkout_sessions`. The exclusion there was
+    specific to a table whose token establishes the tenant; a
+    refund is reached only after a principal has proved one.
+    """
+
+    return _load(
+        "tenant_rls_stage_four_under_test",
+        BACKEND
+        / "alembic"
+        / "versions"
+        / "b4e8c2f71a05_payment_refunds.py",
+    )
+
+
 def stage_three():
     """Phase 7G.15's two tenant-owned tables.
 
@@ -121,13 +138,14 @@ def stage_three():
 
 
 def protected_tables():
-    """The union of all three rollout stages."""
+    """The union of all four rollout stages."""
 
     return tuple(
         sorted(
             set(migration().RLS_TABLES)
             | set(stage_two().RLS_TABLES)
             | set(stage_three().RLS_TABLES)
+            | set(stage_four().RLS_TABLES)
         )
     )
 
@@ -500,6 +518,12 @@ def test_the_protected_set_is_the_whole_payment_domain():
         "payment_orders",
         # Phase 7G.15, stage three.
         "payment_reference_registry",
+        # Phase 7G.17, stage four. The refund ledger. Covered
+        # rather than excluded: `checkout_sessions` is excluded
+        # because its token establishes the tenant, which would
+        # make a tenant predicate circular. A refund is reached
+        # only after a principal has already proved a tenant.
+        "payment_refunds",
         "provider_accounts",
     )
 
@@ -524,6 +548,7 @@ def test_every_tenant_table_is_classified():
         | set(module.EXCLUDED_TABLES)
         | set(stage_two().RLS_TABLES)
         | set(stage_three().RLS_TABLES)
+        | set(stage_four().RLS_TABLES)
         # Phase 7G.16 declares its exclusion in its own
         # migration. See `test_checkout_sessions_is_excluded`
         # below for why that table cannot be under a policy.
@@ -660,6 +685,13 @@ def test_only_the_approved_modules_bind_a_tenant_context():
         "app/services/payment_initiation.py",
         "app/services/payment_status.py",
         "app/services/provider_event_processing.py",
+        # Phase 7G.17. Binds only after
+        # `authorize_principal` has confirmed the principal may
+        # act in the organization, and the organization is a
+        # parameter rather than a request field -- an API
+        # credential naming another tenant is denied before the
+        # bind is reached.
+        "app/services/refunds.py",
         # Phase 7G.16.
         #
         # `checkout_sessions` binds after `authorize_principal`

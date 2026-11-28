@@ -174,6 +174,23 @@ class PaymentAttempt(Base):
         server_default=func.now(),
     )
 
+    #: How much of this attempt is refunded **or reserved** for
+    #: an in-flight refund, in minor units.
+    #:
+    #: A stored running total rather than a sum over
+    #: ``payment_refunds``, because only a stored column can
+    #: carry the CHECK that makes over-refunding impossible --
+    #: see migration b4e8c2f71a05's docstring. It counts
+    #: in-flight refunds because a balance check that ignored
+    #: them would let two concurrent requests each find room for
+    #: the same money. Last in the declaration because
+    #: ``ADD COLUMN`` appends it.
+    refunded_minor_units: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        server_default=text("0"),
+    )
+
     __table_args__ = (
         ForeignKeyConstraint(
             [
@@ -248,6 +265,17 @@ class PaymentAttempt(Base):
                 "'authorized', 'succeeded'"
                 ")"
             ),
+        ),
+        CheckConstraint(
+            "refunded_minor_units >= 0",
+            name="refunded_nonnegative",
+        ),
+        # The structural over-refund guard. A table CHECK rather
+        # than application logic, precisely so that it holds when
+        # the application is wrong.
+        CheckConstraint(
+            "refunded_minor_units <= amount_minor_units",
+            name="refunded_within_amount",
         ),
     )
 

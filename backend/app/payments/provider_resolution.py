@@ -70,8 +70,10 @@ from app.core.config import get_settings
 from app.models.payments import ProviderAccount
 from app.payments.contracts import (
     CreatePaymentCommand,
+    CreateRefundCommand,
     FetchPaymentCommand,
     PaymentResult,
+    RefundResult,
 )
 from app.payments.provider_identity import (
     SANDBOX_PROVIDER_CODE,
@@ -213,6 +215,16 @@ class AuthenticatedProvider:
     ``ProviderReferenceEvidence`` with
     ``PROVIDER_RESPONSE``. A test asserts that by walking the
     syntax tree.
+
+    The refund methods deliberately produce **no** evidence and
+    return the adapter's ``RefundResult`` unchanged. A refund
+    reference is not a payment reference: it never reaches
+    ``payment_attempts.provider_payment_id``, it is not claimed
+    in the payment reference registry, and it must not satisfy
+    the reference-assignment boundary. Returning payment
+    evidence from a refund would hand a refund the authority to
+    name a payment, so the two stay separate and the syntax-tree
+    test above keeps holding.
     """
 
     __slots__ = ("_binding", "_delegate")
@@ -330,6 +342,50 @@ class AuthenticatedProvider:
         self._check(command)
 
         return self._delegate.fetch_payment(command)
+
+    def create_refund(
+        self,
+        command: CreateRefundCommand,
+    ) -> RefundResult:
+        """Ask the provider to refund part or all of a payment.
+
+        Raises ``ProviderError`` unchanged, so the caller decides
+        recovery through ``choose_provider_recovery`` rather than
+        receiving a decision taken here -- the same contract
+        ``create_payment`` offers.
+
+        Returns no ``ProviderReferenceEvidence``. See the class
+        docstring: a refund reference may not acquire the
+        authority a payment reference carries.
+        """
+
+        if not isinstance(command, CreateRefundCommand):
+            raise TypeError("Expected CreateRefundCommand")
+
+        self._check(command)
+
+        return self._delegate.create_refund(command)
+
+    def reconcile_refund(
+        self,
+        command: CreateRefundCommand,
+    ) -> RefundResult | None:
+        """Look up the original result of an earlier refund.
+
+        A read. It creates nothing, so it is the only safe thing
+        to do after an ambiguous ``create_refund``. ``None``
+        means this process has no record of the call, and that is
+        **not** proof that money did not move -- so a caller must
+        not turn it into permission to refund again, and
+        ``app/services/refunds.py`` does not.
+        """
+
+        if not isinstance(command, CreateRefundCommand):
+            raise TypeError("Expected CreateRefundCommand")
+
+        self._check(command)
+
+        return self._delegate.reconcile_refund(command)
 
 
 def read_provider_account(

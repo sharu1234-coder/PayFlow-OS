@@ -524,6 +524,46 @@ CHECKOUT_SESSIONS = counter(
     },
 )
 
+REFUNDS = counter(
+    "payflow_refunds_total",
+    "Refund requests, by channel and outcome.",
+    {
+        # `dashboard` or `api`, matching
+        # payment_refunds.requested_via. Two values, so the
+        # series stays bounded.
+        "path": ("dashboard", "api"),
+        "outcome": (
+            # The provider accepted and settled it.
+            "succeeded",
+            # The provider accepted it but has not settled yet.
+            "pending",
+            # The provider refused. No money moved.
+            "failed",
+            # The same idempotency key; the first outcome was
+            # returned and no second refund was requested.
+            "replayed",
+            # Refused by policy before any provider was asked:
+            # not refundable, wrong currency, over the balance,
+            # below the floor, too many refunds.
+            "refused",
+            # Refused by authorization.
+            "denied",
+            # Another refund for this payment is in flight, or
+            # the same key arrived with different parameters.
+            "conflict",
+            # The provider's answer is unknown and the reserved
+            # balance is deliberately still held. Alert on this
+            # one: money may have moved.
+            "unresolved",
+            # The feature is switched off.
+            "unavailable",
+        ),
+    },
+    # No amount, no currency, no attempt id, no key identifier.
+    # An amount is unbounded cardinality and a reference
+    # identifies a payer's transaction.
+)
+
 CHECKOUT_PAYMENTS = counter(
     "payflow_checkout_payments_total",
     "Payment presses on the hosted checkout, by outcome.",

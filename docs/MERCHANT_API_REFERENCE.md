@@ -522,17 +522,162 @@ the order id.
 
 ## 8. Refunds
 
-**Not implemented.** `refunds.request` can be granted to a key and
-no endpoint accepts it; the scope exists so that keys issued today
-do not need re-issuing later.
+Requires the `refunds.request` scope. Reading a refund requires
+`payments.read`.
 
-What has to be true first is recorded in
-`docs/security/PHASE_7G_15_IMPLEMENTATION_REPORT.md` §9. The short
-version: the payment reference registry admits only payment
-references, the state model has no refund states, and a refund
-needs its own idempotency and its own reference ownership. None of
-that is hard; all of it is unbuilt, and inventing it halfway would
-be worse than its absence.
+### Refund a payment
+
+A refund is a subresource of the payment it reverses, so the
+payment is named in the path and the body carries only the
+instruction. No request body in this API names a payment, an
+attempt, a provider reference or a status.
+
+```http
+POST /api/v1/merchant/payments/{payment_id}/refunds
+Authorization: Bearer pf_sk_sbx_<id>_<secret>
+Idempotency-Key: refund-invoice-2026-0914-01
+Content-Type: application/json
+
+{
+  "amount_minor_units": 1000000,
+  "currency": "INR",
+  "reason": "requested_by_customer"
+}
+```
+
+`201 Created`:
+
+```json
+{
+  "id": "0f1a...",
+  "payment_id": "6d7bfc9c-2e6a-4011-a2a2-9a063741c6f2",
+  "order_id": "43adeca8-...",
+  "status": "succeeded",
+  "amount_minor_units": 1000000,
+  "currency": "INR",
+  "reason": "requested_by_customer",
+  "failure_code": null,
+  "provider_refund_id": "sim_ref_<32 hex>",
+  "refunded_minor_units": 1000000,
+  "refundable_minor_units": 23990000,
+  "refund_posture": "partial",
+  "created_at": "2026-11-29T02:41:53.451906Z",
+  "completed_at": "2026-11-29T02:41:53.489112Z"
+}
+```
+
+`reason` is a closed vocabulary:
+`requested_by_customer`, `duplicate`, `fraudulent`,
+`order_cancelled`, `service_not_delivered`, `other`. Free text is
+refused, because this value is rendered on a page and read back
+in an audit trail.
+
+`status` is `pending`, `succeeded` or `failed`. A `pending`
+refund has been accepted by the provider and not yet settled;
+poll `GET /refunds/{id}` rather than refunding again.
+
+### Read a refund
+
+```http
+GET /api/v1/merchant/refunds/{refund_id}
+```
+
+A refund belonging to another account answers `404`, not `403`.
+A refusal does not confirm that an identifier exists.
+
+### Partial refunds, and the balance
+
+You may refund a payment many times. The platform holds one
+invariant in the database itself:
+
+> the total refunded or in flight never exceeds the amount
+> captured.
+
+`refundable_minor_units` on every response is what is left. It
+is not a hint: a request above it is refused with
+`amount_exceeds_refundable`, and the refusal tells you the real
+figure so you do not have to recompute it.
+
+The minimum refund is **100 minor units** — except for the last
+remainder. If 50 paise are all that is left, you may refund
+exactly 50 paise, because otherwise a payment could never be
+fully refunded.
+
+A payment may carry at most **32 refunds**.
+
+### Idempotency
+
+`Idempotency-Key` is required, minimum 10 characters, from
+`[A-Za-z0-9_-]`.
+
+- The **same key with the same body** returns the original
+  refund with `200`, not `201`. No second refund is made.
+- The **same key with a different body** is `409
+  idempotency_key_reused`. Returning the first refund for a
+  second, different request would silently refund the wrong
+  amount.
+- A **failed** refund keeps its key. To try again, use a new
+  key: the first attempt is a recorded fact, not a draft.
+
+### What happens to the money if something goes wrong
+
+Three outcomes, and they are different on purpose.
+
+**The provider refuses.** `status` is `failed`, `failure_code`
+is set, and the reserved balance is **released** — the amount
+becomes refundable again.
+
+**Another refund is in flight.** `409 refund_in_progress`. Retry
+with the same key once it settles.
+
+**The provider does not answer.** `503 refund_unresolved`, and
+**the balance stays held**. Nothing is released and no refund
+row is written, because the absence of a provider record is not
+proof that money did not move. Resending with the **same** key
+is safe. Do not resend with a new key — that is how a payer gets
+refunded twice.
+
+### What this endpoint will not do
+
+- **It will not accept a provider reference.** `provider_refund_id`
+  comes from the provider's own answer and is written once. No
+  identity in the system can update it afterwards.
+- **It will not change the payment.** A refunded payment still
+  has status `succeeded`. A refund is a separate record, not a
+  payment running backwards, so your reconciliation should read
+  `refunded_minor_units` rather than expecting a payment status
+  to change.
+- **It will not refund an uncaptured payment.** Only a
+  `succeeded` payment can be refunded;
+  `attempt_not_refundable` covers "not succeeded", "no such
+  payment" and "not yours", deliberately.
+- **It will not convert currency.** `currency` must equal the
+  payment's, or `currency_mismatch`.
+
+### Refund error codes
+
+| Code | HTTP | Meaning |
+| --- | --- | --- |
+| `attempt_not_refundable` | 409 | Not a succeeded payment of yours |
+| `currency_mismatch` | 409 | Currency is not the payment's |
+| `amount_not_positive` | 409 | Amount was zero |
+| `amount_below_minimum` | 409 | Under 100 minor units and not the remainder |
+| `amount_exceeds_refundable` | 409 | Over the remaining balance |
+| `refund_limit_reached` | 409 | 32 refunds already on this payment |
+| `idempotency_key_reused` | 409 | Same key, different body |
+| `refund_in_progress` | 409 | Another refund is in flight |
+| `refund_requires_reconciliation` | 409 | An earlier refund's outcome is unknown and held |
+| `refund_unresolved` | 503 | This refund's outcome is unknown and held |
+| `refund_not_found` | 404 | No such refund in this account |
+| `unavailable` | 503 | Refunds are switched off, or no active provider |
+
+### Sandbox
+
+Refunds run against the sandbox adapter only. The refund outcome
+is driven by your provider account's `refund_scenario`, the same
+way payments are driven by `payment_scenario`, so you can
+exercise `succeeded`, `pending` and refused paths without a real
+provider. **No real money moves, in either direction.**
 
 ---
 

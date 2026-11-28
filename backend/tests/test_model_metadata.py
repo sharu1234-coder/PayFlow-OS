@@ -47,6 +47,11 @@ def test_identity_tables_are_registered():
         "payflow.payment_reference_registry",
         # Phase 7G.16.
         "payflow.checkout_sessions",
+        # Phase 7G.17. The refund ledger: money out. A
+        # payment-domain table holding no identity data -- its
+        # only user reference is the merchant who asked for the
+        # refund, which is attribution, not identity.
+        "payflow.payment_refunds",
     }
     identity_tables = set(Base.metadata.tables) - non_identity_tables
     assert identity_tables == EXPECTED_TABLES

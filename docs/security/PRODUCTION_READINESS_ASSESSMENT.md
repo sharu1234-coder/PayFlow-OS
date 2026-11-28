@@ -844,6 +844,16 @@ limits do exist and are enforced:
 `MAX_ACTIVE_CREDENTIALS_PER_ORGANIZATION = 25`, and one open
 checkout session per order.
 
+**Raised in priority by Phase 7G.17.** The refund endpoint moves
+money *out*, so an unbounded authenticated caller is no longer
+only a cost problem. Two bounds contain it:
+`MAX_REFUNDS_PER_ATTEMPT = 32` and the stored refundable balance,
+which PostgreSQL will not let a refund exceed. Neither is a rate
+limit, and both are deliberately described in
+`PHASE_7G_17_IMPLEMENTATION_REPORT.md` §9 as defence in depth
+rather than a substitute. This is now the largest single gap
+before any live environment.
+
 **Remediation.** The shared, durable counter store this needs
 already exists in shape: `payflow.login_throttle_attempts`, added
 in Phase 7G.9, is a tenant-scoped, prune-by-operator counter
@@ -881,6 +891,44 @@ comparing the rendered pages — plus `X-Frame-Options: DENY`,
 **Remediation.** A separate origin for the checkout, which is a
 deployment decision with nowhere to be deployed.
 **Dependencies:** G2. **Complexity: S** once G2 exists.
+
+#### G31. A pending refund has no settlement path — NOT IMPLEMENTED
+
+**Added 2026-11-29 (Phase 7G.17).** `app/services/refunds.py`
+exposes `settle_refund`, the runtime holds `UPDATE (status,
+completed_at, failure_code)` on `payment_refunds`, and the refund
+state machine is tested — but **no webhook handler calls it.**
+
+**Risk.** A refund the provider accepts as `pending` stays
+`pending` indefinitely, and its reserved balance stays held, so
+that much of the payment is permanently unrefundable in the
+merchant's view. The sandbox adapter resolves synchronously under
+the `success` scenario, which is why this does not surface in
+testing and is recorded here instead.
+
+**What contains it today.** Nothing contains it; it is simply not
+reachable yet, because the only refund path is the sandbox one
+and its default scenario settles in the same call.
+
+**Remediation.** Route `refund.*` events from
+`provider_event_inbox` — which already accepts them — into
+`settle_refund`. The privilege and the policy both exist, so this
+is wiring. **Dependencies:** none. **Complexity: S.**
+
+#### G32. Refunds are unreachable from the dashboard — NOT IMPLEMENTED
+
+**Added 2026-11-29 (Phase 7G.17).** The refund ledger and
+`POST /api/v1/merchant/payments/{payment_id}/refunds` are
+complete. The merchant
+dashboard has no refund control and no refunds list.
+
+**Risk.** Not a security risk. A product one: a merchant who does
+not write code cannot refund a customer, which for a small
+business is the common case and is the audience the brief names.
+
+**Remediation.** A refund control on the order page and a refunds
+view, both reading the service that already exists.
+**Dependencies:** none. **Complexity: M.**
 
 #### G21. No clock-skew monitoring — NOT IMPLEMENTED
 

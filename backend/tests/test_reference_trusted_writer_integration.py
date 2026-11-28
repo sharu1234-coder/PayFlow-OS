@@ -844,11 +844,16 @@ def test_the_registry_grant_is_claim_and_read_only():
 
     versions = REPO_ROOT / "backend" / "alembic" / "versions"
 
+    # Code, not prose. The refund migration explains in its
+    # docstring why it did NOT widen this registry, and a scan
+    # over raw text counted that explanation as ownership --
+    # which is the one thing this test must not do, since the
+    # whole point is to find migrations that touch the table.
     owners = [
         path.name
         for path in sorted(versions.rglob("*.py"))
         if "payment_reference_registry"
-        in path.read_text(encoding="utf-8")
+        in inspection.code_without_prose(path)
     ]
 
     assert owners == [
