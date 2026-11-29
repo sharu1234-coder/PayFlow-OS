@@ -557,11 +557,51 @@ REFUNDS = counter(
             "unresolved",
             # The feature is switched off.
             "unavailable",
+            # Refused by the rate limiter before the replay
+            # lookup, the reservation and the provider call.
+            # Phase 7G.18.
+            "rate_limited",
         ),
     },
     # No amount, no currency, no attempt id, no key identifier.
     # An amount is unbounded cardinality and a reference
     # identifies a payer's transaction.
+)
+
+REFUND_THROTTLE = counter(
+    "payflow_refund_throttle_total",
+    "Refund rate-limit decisions, by bucket and decision.",
+    {
+        # Which bucket refused, or `none` when no single bucket
+        # is responsible: an allowed request, a limiter outage,
+        # or the limiter switched off.
+        "scope": (
+            "refund_actor",
+            "refund_denied",
+            "refund_org",
+            "refund_payment",
+            "none",
+        ),
+        "decision": (
+            # Admitted. The request went on to the replay
+            # lookup.
+            "allowed",
+            # A ceiling was met. No balance was reserved and no
+            # provider was called.
+            "limited",
+            # The limiter could not decide. The refund was
+            # refused, because this endpoint moves money and is
+            # not permitted to run unmetered. ALERT ON THIS.
+            "unavailable",
+            # Switched off by configuration, which means
+            # unmetered. Alert on this too: it should be rare
+            # and brief.
+            "disabled",
+        ),
+    },
+    # No organization id, no key identifier, no attempt id. The
+    # bucket's subject is exactly the unbounded-cardinality
+    # label this must not carry.
 )
 
 CHECKOUT_PAYMENTS = counter(

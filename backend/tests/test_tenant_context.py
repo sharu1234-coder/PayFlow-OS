@@ -113,6 +113,27 @@ def stage_four():
     )
 
 
+def stage_five():
+    """Phase 7G.18's refund rate limiter.
+
+    Covered, like the ledger it protects. The limiter's counters
+    are tenant state: a decision made from another tenant's rows
+    would be an isolation hole, and a tenant able to fill
+    another's bucket could deny them refunds.
+
+    Loaded for its own ``RLS_TABLES``, so this reads the list the
+    migration applies rather than a copy of it.
+    """
+
+    return _load(
+        "tenant_rls_stage_five_under_test",
+        BACKEND
+        / "alembic"
+        / "versions"
+        / "f2c9a47e81d3_refund_throttle_store.py",
+    )
+
+
 def stage_three():
     """Phase 7G.15's two tenant-owned tables.
 
@@ -138,7 +159,7 @@ def stage_three():
 
 
 def protected_tables():
-    """The union of all four rollout stages."""
+    """The union of all five rollout stages."""
 
     return tuple(
         sorted(
@@ -146,6 +167,7 @@ def protected_tables():
             | set(stage_two().RLS_TABLES)
             | set(stage_three().RLS_TABLES)
             | set(stage_four().RLS_TABLES)
+            | set(stage_five().RLS_TABLES)
         )
     )
 
@@ -509,6 +531,14 @@ def test_nothing_is_deferred_any_more():
 
 
 def test_the_protected_set_is_the_whole_payment_domain():
+    """Every table under the tenant policy, enumerated exactly.
+
+    Since Phase 7G.18 the set is the payment domain *plus* one
+    operational table: the refund rate limiter's counters. The
+    name is kept because the payment domain is still what the
+    bulk of it is, and the one addition is called out below.
+    """
+
     assert protected_tables() == (
         "payment_attempt_idempotency_records",
         "payment_attempt_transitions",
@@ -525,6 +555,14 @@ def test_the_protected_set_is_the_whole_payment_domain():
         # only after a principal has already proved a tenant.
         "payment_refunds",
         "provider_accounts",
+        # Phase 7G.18, stage five. The refund rate limiter's
+        # counters. NOT payment data -- opaque bucket counts
+        # with no foreign key to anything -- but tenant data,
+        # and therefore covered: a rate-limit decision made from
+        # another tenant's rows would be an isolation hole, and
+        # a tenant able to fill another's bucket could deny them
+        # refunds entirely.
+        "refund_throttle_attempts",
     )
 
 
@@ -549,6 +587,7 @@ def test_every_tenant_table_is_classified():
         | set(stage_two().RLS_TABLES)
         | set(stage_three().RLS_TABLES)
         | set(stage_four().RLS_TABLES)
+        | set(stage_five().RLS_TABLES)
         # Phase 7G.16 declares its exclusion in its own
         # migration. See `test_checkout_sessions_is_excluded`
         # below for why that table cannot be under a policy.

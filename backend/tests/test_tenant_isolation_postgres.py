@@ -92,6 +92,12 @@ PROTECTED_TABLES = (
     # the rest of the payment graph.
     "payment_refunds",
     "provider_accounts",
+    # Phase 7G.18, gap G29. The refund rate limiter's counters.
+    # Under the policy because a rate-limit decision must not be
+    # made from, or leak, another tenant's traffic -- and
+    # because a limiter whose state were cross-tenant would let
+    # one merchant deny another.
+    "refund_throttle_attempts",
 )
 
 STAGE_TWO_TABLES = (

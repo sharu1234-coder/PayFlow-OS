@@ -132,6 +132,12 @@ from app.payments.refund_policy import (
     validate_refund_reason,
 )
 from app.services import payment_audit
+from app.services.refund_throttle import (
+    RefundRateLimited,
+    RefundThrottleUnavailable,
+    enforce_refund_rate_limits,
+    record_refund_denial,
+)
 from app.services.payment_principals import (
     MerchantUserPrincipal,
     authorize_principal,
@@ -827,6 +833,50 @@ def request_refund(
 
     bind_tenant(db, organization_id)
 
+    # ------------------------------------------------ rate limit
+    # Phase 7G.18, gap G29. Here, and not later, because
+    # everything after this point either reserves balance or
+    # asks a provider to move money. A throttled request reaches
+    # neither.
+    #
+    # After `bind_tenant`, because the limiter's own rows are
+    # under the tenant policy and its WITH CHECK requires a
+    # bound tenant -- and because a limiter keyed on an
+    # unverified organization would let a caller burn a known
+    # merchant's quota.
+    try:
+        enforce_refund_rate_limits(
+            db,
+            organization_id=organization_id,
+            actor_subject=actor_id,
+            attempt_id=attempt_id,
+        )
+
+    except RefundRateLimited:
+        metrics.REFUNDS.increment(
+            path=channel, outcome="rate_limited"
+        )
+        raise
+
+    except RefundThrottleUnavailable:
+        metrics.REFUNDS.increment(
+            path=channel, outcome="unavailable"
+        )
+        # Fail closed. An unmetered money-moving endpoint during
+        # a database incident is worse than a refused refund.
+        # Reported as the existing `unavailable` code so no new
+        # failure shape reaches merchants.
+        raise RefundsUnavailable(
+            "Refunds are not available"
+        ) from None
+
+    # `enforce_refund_rate_limits` COMMITS, which ended the
+    # transaction `bind_tenant` was scoped to. Re-bind, or every
+    # read below runs with no tenant bound and row-level
+    # security correctly answers nothing. Phase 3 re-binds after
+    # its own commit for exactly the same reason.
+    bind_tenant(db, organization_id)
+
     # Resolved here, not passed in. `read_provider_account` is
     # under the tenant policy and fails closed without a bound
     # tenant, so resolution has to happen after the bind -- which
@@ -1000,6 +1050,17 @@ def request_refund(
                 "reason_code": reason,
             },
         )
+
+        # Count the refusal against the probing bucket, in the
+        # same transaction as the audit event so the two cannot
+        # disagree. Phase 7G.18: a caller discovering which
+        # payments exist by guessing produces refusals and
+        # nothing else, which is a shape legitimate traffic does
+        # not have.
+        record_refund_denial(
+            db, organization_id=organization_id
+        )
+
         db.commit()
         raise
 

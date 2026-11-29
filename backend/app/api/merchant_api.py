@@ -109,6 +109,7 @@ from app.services.refunds import (
     read_refund,
     request_refund,
 )
+from app.services.refund_throttle import RefundRateLimited
 from app.payments.contracts import (
     MAX_MINOR_UNITS,
     CreatePaymentCommand,
@@ -217,14 +218,38 @@ CODES = {
         "The refund reason is not one this platform accepts. "
         "Use one of the documented values."
     ),
+    # Phase 7G.18, gap G29. One fixed message, carrying no
+    # ceiling, no window and no count, and never naming which
+    # bucket was hit: the limits are the shape of the control.
+    # The wait is in the Retry-After header, which is the place
+    # a client should read it from.
+    "rate_limited": (
+        "Too many refund requests. Retry after the interval in "
+        "the Retry-After header."
+    ),
 }
 
 
-def _fail(code: str, http_status: int) -> HTTPException:
+def _fail(
+    code: str,
+    http_status: int,
+    *,
+    retry_after: int | None = None,
+) -> HTTPException:
+    headers = {"Cache-Control": "no-store"}
+
+    if retry_after is not None:
+        # MDN documents two forms for this header, an HTTP-date
+        # and a non-negative delay in seconds. The integer form
+        # is used, and never zero: MDN does not define what a
+        # client should do with 0, and a caller that honours the
+        # value must actually have capacity when it returns.
+        headers["Retry-After"] = str(max(1, int(retry_after)))
+
     return HTTPException(
         status_code=http_status,
         detail={"code": code, "message": CODES[code]},
-        headers={"Cache-Control": "no-store"},
+        headers=headers,
     )
 
 
@@ -1190,10 +1215,18 @@ def _refund_response(
                 "flight"
             )
         },
+        status.HTTP_429_TOO_MANY_REQUESTS: {
+            "description": (
+                "Too many refund requests. No balance was "
+                "reserved and no provider was called. See the "
+                "Retry-After header."
+            )
+        },
         status.HTTP_503_SERVICE_UNAVAILABLE: {
             "description": (
-                "Refunds are not enabled, or the provider "
-                "outcome is unknown and is being held"
+                "Refunds are not enabled, the rate limiter "
+                "could not decide, or the provider outcome is "
+                "unknown and is being held"
             )
         },
     },
@@ -1249,6 +1282,17 @@ def create_refund_api(
             reason=payload.reason,
             idempotency_key=idempotency_key,
         )
+
+    except RefundRateLimited as limited:
+        # Before the replay lookup, the reservation and the
+        # provider call, so nothing was reserved and nothing was
+        # asked of a provider. Which bucket was hit is in the
+        # metric and the log, never in the response.
+        raise _fail(
+            "rate_limited",
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            retry_after=limited.retry_after_seconds,
+        ) from None
 
     except RefundsUnavailable:
         raise _fail(

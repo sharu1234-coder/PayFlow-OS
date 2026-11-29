@@ -52,6 +52,15 @@ def test_identity_tables_are_registered():
         # only user reference is the merchant who asked for the
         # refund, which is attribution, not identity.
         "payflow.payment_refunds",
+        # Phase 7G.18, gap G29. Refund rate-limiter counters.
+        # Not identity data, for the same reason
+        # login_throttle_attempts is not: opaque bucket counters
+        # and no foreign key to anything. Unlike the login
+        # table it does carry organization_id, because the
+        # limiter's state is tenant state and goes under the
+        # tenant policy -- but a tenant reference is not
+        # identity data either.
+        "payflow.refund_throttle_attempts",
     }
     identity_tables = set(Base.metadata.tables) - non_identity_tables
     assert identity_tables == EXPECTED_TABLES

@@ -858,9 +858,41 @@ before any live environment.
 phase, asks for a limit on "how often a client can interact with
 the API within a defined timeframe", "fine tuned based on the
 business needs. Some API Endpoints might require stricter
-policies." The refund endpoint is such an endpoint and has no
-limit. With the Phase 7G.17A defect closed, this is the largest
+policies." The refund endpoint is such an endpoint and had no
+limit. With the Phase 7G.17A defect closed, this was the largest
 remaining externally reachable risk on the refund surface.
+
+**NARROWED, NOT CLOSED, by Phase 7G.18.** The refund surface now
+has a rate limiter: four buckets (per account, per credential,
+per payment, and one on refused requests), a sliding window over
+an append-only table under the tenant policy, serialized across
+workers by a transaction-scoped advisory lock, failing closed.
+429 with `Retry-After`, and a throttled request reserves no
+balance, opens no reservation and never reaches a provider. See
+`PHASE_7G_18_RATE_LIMITING_REPORT.md`.
+
+**G29 remains OPEN**, and the title still reads "any merchant
+surface" because that is still true. What is covered is one
+endpoint. What is not:
+
+- **The rest of the merchant API.** `POST /payment-orders` and
+  `POST /checkout-sessions` are unlimited. They do not move money
+  out, so the exposure is cost and storage rather than funds, but
+  it is the same gap.
+- **The hosted checkout.** Payer-facing, unauthenticated, and
+  therefore the surface where an IP or device signal would
+  actually be the right identity -- which the refund limiter
+  deliberately does not use.
+- **The dashboard.** Session-authenticated and unlimited.
+- **Global burst protection.** Not implemented, and not an
+  oversight: a cross-tenant limit needs state outside the tenant
+  policy, which means a shared store, which means a new
+  dependency. Recorded as a decision requiring approval in
+  `PHASE_7G_18_RATE_LIMITING_REPORT.md` §4.9 and §12.
+
+Closing G29 means covering those four. The refund limiter is
+built to be reused for the first three: the policy module is pure
+and scope-agnostic, and only the subjects would change.
 
 **Remediation.** The shared, durable counter store this needs
 already exists in shape: `payflow.login_throttle_attempts`, added

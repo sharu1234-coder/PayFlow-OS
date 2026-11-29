@@ -677,7 +677,63 @@ refunded twice.
 | `refund_unresolved` | 503 | This refund's outcome is unknown and held |
 | `refund_not_found` | 404 | No such refund in this account |
 | `reason_not_recognised` | 422 | `reason` is not one of the six documented values |
+| `rate_limited` | 429 | Too many refund requests. See `Retry-After` |
 | `unavailable` | 503 | Refunds are switched off, or no active provider |
+
+### Rate limits
+
+Refund requests are rate limited. A request over a limit answers
+**429** with a `Retry-After` header:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 12
+Cache-Control: no-store
+
+{
+  "detail": {
+    "code": "rate_limited",
+    "message": "Too many refund requests. Retry after the interval in the Retry-After header."
+  }
+}
+```
+
+**Honour `Retry-After`.** It is a whole number of seconds and it
+is never `0`. Waiting that long is enough to regain capacity.
+
+**A throttled request does nothing.** No balance is reserved, no
+refund row is written, no reservation is opened and the provider
+is never contacted. It is safe to retry — with the **same**
+idempotency key, as always.
+
+There are four limits, and they apply together:
+
+- per merchant account,
+- per API key or dashboard user — **tighter** than the account,
+  because one leaked credential should not drain your whole
+  quota,
+- per payment,
+- and one on **refused** requests, which is lower than the
+  others. Repeated refusals look like probing, so an integration
+  that retries into a `409` rather than fixing the request will
+  be throttled sooner than one that succeeds.
+
+**The response does not say which limit you hit, or what it is.**
+That is deliberate. Use `Retry-After`.
+
+**An idempotent replay consumes capacity.** Resending the same
+key returns the original refund and still counts as a request. A
+limiter you could step around by replaying one key would not be
+a limiter. The documented recovery path needs a handful of
+requests and sits far below any of the limits.
+
+If you need higher limits, ask. They are configuration, not
+code — the defaults suit interactive and small-batch use.
+
+> **Availability note.** If the rate limiter itself cannot be
+> reached, refunds are refused with `503 unavailable` rather than
+> allowed through unmetered. An endpoint that moves money is not
+> permitted to run without its limiter.
 
 ### Sandbox
 

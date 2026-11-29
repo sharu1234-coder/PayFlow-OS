@@ -51,6 +51,8 @@ ENDPOINTS = f"{SCHEMA}.provider_webhook_endpoints"
 CHECKOUTS = f"{SCHEMA}.checkout_sessions"
 
 REFUNDS = f"{SCHEMA}.payment_refunds"
+# Phase 7G.18, gap G29. The refund rate limiter's counters.
+REFUND_THROTTLE = f"{SCHEMA}.refund_throttle_attempts"
 INBOX = f"{SCHEMA}.provider_event_inbox"
 ATTEMPTS = f"{SCHEMA}.payment_attempts"
 AUDIT = f"{SCHEMA}.audit_events"
@@ -102,6 +104,25 @@ RUNTIME_ATTEMPT_UPDATE = frozenset({
 #: reference; a refund reference is held to the same rule, which
 #: is why a refund row is written after the provider call with
 #: the reference already in it.
+#: Exactly the columns the refund limiter may read and append.
+#:
+#: Exact sets, not "at least": a limiter whose counters the
+#: runtime could UPDATE would be a limiter the runtime could
+#: edit down, and one it could DELETE would be a limiter a
+#: caller could reset after filling it.
+RUNTIME_REFUND_THROTTLE_SELECT = frozenset({
+    "organization_id",
+    "scope",
+    "subject",
+    "occurred_at",
+})
+
+RUNTIME_REFUND_THROTTLE_INSERT = frozenset({
+    "organization_id",
+    "scope",
+    "subject",
+})
+
 RUNTIME_REFUND_UPDATE = frozenset({
     "status",
     "completed_at",
@@ -1852,6 +1873,164 @@ def assert_tenant_row_level_security(conn) -> None:
         )
 
 
+def assert_refund_throttle(conn, measured) -> None:
+    """The refund rate limiter's counters. Phase 7G.18, gap G29.
+
+    Measured against the live catalog, not read from the
+    migration, so a hand-applied grant in a deployment fails the
+    build.
+
+    The withholdings matter more here than the grants. A limiter
+    is only a control while its counters cannot be edited by the
+    identity it is limiting.
+    """
+
+    select_columns = columns_with(
+        conn,
+        role=RUNTIME,
+        table=REFUND_THROTTLE,
+        privilege="SELECT",
+    )
+
+    check(
+        "runtime limiter SELECT is exactly the four counted "
+        "columns",
+        select_columns == RUNTIME_REFUND_THROTTLE_SELECT,
+        str(sorted(select_columns)),
+    )
+
+    insert_columns = columns_with(
+        conn,
+        role=RUNTIME,
+        table=REFUND_THROTTLE,
+        privilege="INSERT",
+    )
+
+    check(
+        "runtime limiter INSERT is exactly three columns",
+        insert_columns == RUNTIME_REFUND_THROTTLE_INSERT,
+        str(sorted(insert_columns)),
+    )
+
+    # The timestamp is readable and not writable, which is what
+    # stops a request being backdated out of its window.
+    check(
+        "runtime cannot write the limiter timestamp",
+        "occurred_at" not in insert_columns,
+    )
+
+    # The identifier is neither readable nor writable, which is
+    # what makes ORM db.add() unusable for this table and forces
+    # a Core INSERT with no RETURNING.
+    for privilege in ("SELECT", "INSERT"):
+        check(
+            f"runtime holds no {privilege} on the limiter id",
+            "id"
+            not in columns_with(
+                conn,
+                role=RUNTIME,
+                table=REFUND_THROTTLE,
+                privilege=privilege,
+            ),
+        )
+
+    # The inverted detector. A counter the runtime can lower, or
+    # a row it can remove, is not a limit.
+    for privilege in ("UPDATE", "DELETE", "TRUNCATE", "REFERENCES"):
+        held = table_privileges(
+            conn, role=RUNTIME, table=REFUND_THROTTLE
+        )
+
+        check(
+            f"runtime holds no {privilege} on the limiter",
+            not held.get(privilege, False),
+            str(sorted(k for k, v in held.items() if v)),
+        )
+
+    # Column-level only, and only the privileges PostgreSQL
+    # actually grants per column: SELECT, INSERT, UPDATE and
+    # REFERENCES. DELETE and TRUNCATE are table-level, and
+    # `has_column_privilege` rejects them with "unrecognized
+    # privilege type" rather than returning false -- so asking
+    # about them here crashes the gate instead of failing it.
+    # They are covered by the table-level loop above.
+    for privilege in ("UPDATE", "REFERENCES"):
+        check(
+            f"runtime holds no column-level {privilege} on the "
+            "limiter",
+            columns_with(
+                conn,
+                role=RUNTIME,
+                table=REFUND_THROTTLE,
+                privilege=privilege,
+            )
+            == frozenset(),
+        )
+
+    # Neither webhook identity has any business here.
+    for role in (VERIFIER, INGESTOR):
+        held = table_privileges(
+            conn, role=role, table=REFUND_THROTTLE
+        )
+
+        check(
+            f"{role} holds nothing on the refund limiter",
+            not any(held.values()),
+            str(sorted(k for k, v in held.items() if v)),
+        )
+
+    # Under the tenant policy, like the refunds it protects, so a
+    # decision can neither be made from nor leak another
+    # tenant's traffic.
+    enabled = conn.execute(
+        """
+        SELECT cl.relrowsecurity
+        FROM pg_class cl
+        JOIN pg_namespace n ON n.oid = cl.relnamespace
+        WHERE n.nspname = %s AND cl.relname = %s
+        """,
+        (SCHEMA, "refund_throttle_attempts"),
+    ).fetchone()
+
+    check(
+        "the refund limiter has row-level security enabled",
+        bool(enabled) and enabled[0] is True,
+        str(enabled),
+    )
+
+    policies = conn.execute(
+        """
+        SELECT policyname, roles::text
+        FROM pg_policies
+        WHERE schemaname = %s AND tablename = %s
+        """,
+        (SCHEMA, "refund_throttle_attempts"),
+    ).fetchall()
+
+    check(
+        "the refund limiter carries exactly one policy",
+        len(policies) == 1,
+        str(policies),
+    )
+
+    if policies:
+        check(
+            "the limiter policy is the shared tenant_scope",
+            policies[0][0] == "tenant_scope",
+            str(policies[0][0]),
+        )
+
+        # PostgreSQL 18 renders a policy with no TO clause as
+        # {public}; older versions render {-}. Either means the
+        # policy applies to every non-owner role, including one
+        # added later.
+        check(
+            "the limiter policy binds PUBLIC, not a role list",
+            policies[0][1] in ("{public}", "{-}"),
+            str(policies[0][1]),
+        )
+
+
 def assert_payment_refunds(conn, measured) -> None:
     """The refund boundary. Money out. Phase 7G.17.
 
@@ -2437,6 +2616,8 @@ def main() -> int:
         assert_checkout_sessions(conn, measured)
         print("--- refunds ---")
         assert_payment_refunds(conn, measured)
+        print("--- refund rate limiter ---")
+        assert_refund_throttle(conn, measured)
 
         print("--- shared ---")
         assert_shared(conn, measured)

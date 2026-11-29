@@ -64,6 +64,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -88,6 +89,7 @@ from app.services import (
     payment_transitions,
 )
 from app.services import refunds as refunds_service
+from app.services import refund_throttle as throttle_service
 from app.services.payment_initiation import (
     initiate_provider_payment,
 )
@@ -856,6 +858,18 @@ def clean_refund_state(migrator_engine, tenants):
             text(
                 f"UPDATE {SCHEMA}.payment_attempts "
                 "SET refunded_minor_units = 0 "
+                "WHERE organization_id = ANY(:ids)"
+            ),
+            {"ids": organizations},
+        )
+
+        # Phase 7G.18. Without this every test after the first
+        # inherits the previous test's rate-limit buckets, and
+        # the suite would fail in an order-dependent way that
+        # looks like a limiter bug.
+        connection.execute(
+            text(
+                f"DELETE FROM {SCHEMA}.refund_throttle_attempts "
                 "WHERE organization_id = ANY(:ids)"
             ),
             {"ids": organizations},
@@ -2511,3 +2525,855 @@ def test_the_routes_are_in_the_published_schema(client):
 
     assert f"{API}/payments/{{payment_id}}/refunds" in paths
     assert f"{API}/refunds/{{refund_id}}" in paths
+
+
+# ===============================================================
+# G. Rate limiting and abuse protection
+#
+# Phase 7G.18, gap G29. OWASP API4:2023 asks for "a limit on how
+# often a client can interact with the API within a defined
+# timeframe", "fine tuned based on the business needs. Some API
+# Endpoints might require stricter policies." A refund endpoint is
+# such an endpoint.
+#
+# Every ceiling here is overridden to something small, so these
+# are arithmetic rather than endurance. Nothing sleeps: window
+# expiry is pure arithmetic and is exercised in
+# `test_refund_rate_policy.py`, where it needs no clock at all.
+# ===============================================================
+
+
+def _limit_settings(real, **ceilings):
+    """Real settings with small ceilings.
+
+    Only the ceilings move. The windows stay at their shipped
+    values, so a test cannot accidentally pass because its window
+    expired mid-run.
+    """
+
+    overrides = {
+        "refund_org_rate_ceiling": 100,
+        "refund_actor_rate_ceiling": 100,
+        "refund_payment_rate_ceiling": 100,
+        "refund_denied_rate_ceiling": 100,
+    }
+    overrides.update(ceilings)
+
+    return _Shim(real, **overrides)
+
+
+@pytest.fixture
+def limits(monkeypatch, refund_settings):
+    """Override the limiter's ceilings for one test.
+
+    Patches the settings the limiter itself reads, rather than a
+    global, so an override cannot leak into another test.
+    """
+
+    def apply(**ceilings):
+        shim = _limit_settings(refund_settings, **ceilings)
+
+        monkeypatch.setattr(
+            throttle_service, "get_settings", lambda: shim
+        )
+
+        return shim
+
+    return apply
+
+
+def _fill_bucket(
+    migrator_engine,
+    organization_id,
+    *,
+    scope,
+    subject,
+    count,
+):
+    """Pre-load a bucket, as the table owner.
+
+    Used wherever a test needs a request to be turned away
+    *without* a successful refund happening first, so the
+    assertions can be "nothing moved at all" rather than "one
+    refund's worth moved". Written as the owner because the
+    runtime role deliberately cannot reach past its own
+    three-column INSERT.
+    """
+
+    with migrator_engine.begin() as connection:
+        for _ in range(count):
+            connection.execute(
+                text(
+                    f"INSERT INTO {SCHEMA}."
+                    "refund_throttle_attempts "
+                    "(organization_id, scope, subject) "
+                    "VALUES (:org, :scope, :subject)"
+                ),
+                {
+                    "org": organization_id,
+                    "scope": scope,
+                    "subject": str(subject).lower(),
+                },
+            )
+
+
+def _throttle_rows(migrator_engine, organization_id, scope=None):
+    sql = (
+        "SELECT scope, subject FROM "
+        f"{SCHEMA}.refund_throttle_attempts "
+        "WHERE organization_id = :org"
+    )
+
+    params = {"org": organization_id}
+
+    if scope is not None:
+        sql += " AND scope = :scope"
+        params["scope"] = scope
+
+    with migrator_engine.connect() as connection:
+        return connection.execute(
+            text(sql), params
+        ).mappings().all()
+
+
+# ---------------------------------------------------------------
+# Below, at, and over
+# ---------------------------------------------------------------
+
+
+def test_requests_below_the_limit_are_admitted(
+    client, keys, make_payment, limits
+):
+    limits(refund_payment_rate_ceiling=5)
+
+    payment_id = make_payment()
+
+    for index in range(4):
+        response = _refund(client, keys.full, payment_id)
+
+        assert response.status_code == 201, (
+            f"request {index + 1}: {response.text}"
+        )
+
+
+def test_a_ceiling_of_three_permits_exactly_three(
+    client, keys, make_payment, limits
+):
+    """The ceiling is the last allowed request, not the first
+    refused one.
+
+    This was wrong in the first implementation: the policy
+    compared ``>=`` against a count that already included the
+    current request, so a ceiling of three permitted two and a
+    ceiling of one permitted nothing at all. Pinned here at the
+    HTTP boundary as well as in the offline suite, because the
+    number an operator configures is the number they should get.
+    """
+
+    limits(refund_payment_rate_ceiling=3)
+
+    payment_id = make_payment()
+
+    for index in range(3):
+        allowed = _refund(client, keys.full, payment_id)
+
+        assert allowed.status_code == 201, (
+            f"request {index + 1}: {allowed.text}"
+        )
+
+    refused = _refund(client, keys.full, payment_id)
+
+    assert refused.status_code == 429, refused.text
+    assert _code(refused) == "rate_limited"
+
+
+def test_requests_over_the_limit_stay_refused(
+    client, keys, make_payment, limits
+):
+    limits(refund_payment_rate_ceiling=2)
+
+    payment_id = make_payment()
+
+    for _ in range(2):
+        assert (
+            _refund(client, keys.full, payment_id).status_code
+            == 201
+        )
+
+    for _ in range(3):
+        refused = _refund(client, keys.full, payment_id)
+
+        assert refused.status_code == 429, refused.text
+
+
+def test_a_throttled_request_still_counts(
+    client, keys, make_payment, limits, migrator_engine, tenants
+):
+    """A limiter that stopped counting once it began refusing
+    would let a caller hammer the boundary indefinitely.
+    """
+
+    limits(refund_payment_rate_ceiling=1)
+
+    payment_id = make_payment()
+
+    # One allowed, two refused.
+    for _ in range(3):
+        _refund(client, keys.full, payment_id)
+
+    rows = _throttle_rows(
+        migrator_engine,
+        tenants.primary.organization_id,
+        scope="refund_payment",
+    )
+
+    # One row per request, including the two that were refused.
+    assert len(rows) == 3
+
+
+# ---------------------------------------------------------------
+# What a refusal must not do
+# ---------------------------------------------------------------
+
+
+def test_a_throttled_request_reserves_no_balance(
+    client, keys, make_payment, limits, migrator_engine, tenants
+):
+    limits(refund_payment_rate_ceiling=1)
+
+    payment_id = make_payment()
+
+    # Pre-fill the bucket as the owner, so THIS request is the
+    # one turned away and the assertions below can be "nothing
+    # moved at all" rather than "one refund's worth moved".
+    _fill_bucket(
+        migrator_engine,
+        tenants.primary.organization_id,
+        scope="refund_payment",
+        subject=payment_id,
+        count=1,
+    )
+
+    refused = _refund(client, keys.full, payment_id)
+
+    assert refused.status_code == 429, refused.text
+
+    assert _refunded_total(migrator_engine, payment_id) == 0
+    assert _refund_rows(migrator_engine, payment_id) == []
+
+
+def test_a_throttled_request_opens_no_reservation(
+    client, keys, make_payment, limits, migrator_engine, tenants
+):
+    """Not merely "no balance moved": no idempotency reservation
+    either. One left behind would make the caller's documented
+    retry answer `refund_in_progress` indefinitely.
+    """
+
+    limits(refund_payment_rate_ceiling=1)
+
+    payment_id = make_payment()
+
+    # Pre-fill the bucket as the owner, so THIS request is the
+    # one turned away and the assertions below can be "nothing
+    # moved at all" rather than "one refund's worth moved".
+    _fill_bucket(
+        migrator_engine,
+        tenants.primary.organization_id,
+        scope="refund_payment",
+        subject=payment_id,
+        count=1,
+    )
+
+    refused = _refund(client, keys.full, payment_id)
+
+    assert refused.status_code == 429, refused.text
+    assert (
+        _reservations(
+            migrator_engine, tenants.primary.organization_id
+        )
+        == []
+    )
+
+
+def test_a_throttled_request_never_reaches_the_provider(
+    client,
+    keys,
+    make_payment,
+    limits,
+    monkeypatch,
+    migrator_engine,
+    tenants,
+):
+    """Structural, not incidental.
+
+    The limiter runs before `resolve_payment_provider`, so a
+    throttled request cannot reach a provider even to look one
+    up. Proven by making resolution itself fail: if the request
+    still answers 429, the limiter refused first.
+    """
+
+    limits(refund_payment_rate_ceiling=1)
+
+    payment_id = make_payment()
+
+    # Pre-fill the bucket as the owner, so THIS request is the
+    # one turned away and the assertions below can be "nothing
+    # moved at all" rather than "one refund's worth moved".
+    _fill_bucket(
+        migrator_engine,
+        tenants.primary.organization_id,
+        scope="refund_payment",
+        subject=payment_id,
+        count=1,
+    )
+
+    def refuse_to_resolve(*args, **kwargs):
+        raise AssertionError(
+            "the provider was resolved for a throttled request"
+        )
+
+    monkeypatch.setattr(
+        refunds_service,
+        "resolve_payment_provider",
+        refuse_to_resolve,
+    )
+
+    refused = _refund(client, keys.full, payment_id)
+
+    assert refused.status_code == 429, refused.text
+
+
+def test_a_throttled_request_writes_no_refund_audit_event(
+    client, keys, make_payment, limits, migrator_engine, tenants
+):
+    """A request the limiter turned away is not a decision about
+    money, so nothing should record one.
+    """
+
+    limits(refund_payment_rate_ceiling=1)
+
+    payment_id = make_payment()
+
+    # Pre-fill the bucket as the owner, so THIS request is the
+    # one turned away and the assertions below can be "nothing
+    # moved at all" rather than "one refund's worth moved".
+    _fill_bucket(
+        migrator_engine,
+        tenants.primary.organization_id,
+        scope="refund_payment",
+        subject=payment_id,
+        count=1,
+    )
+
+    before = len(
+        _audit_events(
+            migrator_engine, tenants.primary.organization_id
+        )
+    )
+
+    refused = _refund(client, keys.full, payment_id)
+
+    assert refused.status_code == 429, refused.text
+
+    after = _audit_events(
+        migrator_engine, tenants.primary.organization_id
+    )
+
+    assert len(after) == before
+
+
+# ---------------------------------------------------------------
+# Retry-After
+# ---------------------------------------------------------------
+
+
+def test_a_throttled_response_carries_retry_after(
+    client, keys, make_payment, limits, migrator_engine, tenants
+):
+    limits(refund_payment_rate_ceiling=1)
+
+    payment_id = make_payment()
+
+    _fill_bucket(
+        migrator_engine,
+        tenants.primary.organization_id,
+        scope="refund_payment",
+        subject=payment_id,
+        count=1,
+    )
+
+    refused = _refund(client, keys.full, payment_id)
+
+    assert refused.status_code == 429, refused.text
+
+    value = refused.headers.get("retry-after")
+
+    assert value is not None, dict(refused.headers)
+
+    # MDN documents the delay-seconds form as "a non-negative
+    # decimal integer". Never zero: MDN does not define what a
+    # client should do with 0, and a caller honouring the value
+    # must have capacity when it returns.
+    assert value.isdigit(), value
+    assert int(value) >= 1
+
+    # And bounded by the window it was derived from.
+    assert int(value) <= 60
+
+
+def test_a_throttled_response_is_no_store(
+    client, keys, make_payment, limits, migrator_engine, tenants
+):
+    limits(refund_payment_rate_ceiling=1)
+
+    payment_id = make_payment()
+
+    _fill_bucket(
+        migrator_engine,
+        tenants.primary.organization_id,
+        scope="refund_payment",
+        subject=payment_id,
+        count=1,
+    )
+
+    refused = _refund(client, keys.full, payment_id)
+
+    assert refused.status_code == 429, refused.text
+    assert "no-store" in refused.headers.get("cache-control", "")
+
+
+def test_a_throttled_response_discloses_no_limit(
+    client, keys, make_payment, limits, migrator_engine, tenants
+):
+    """The ceiling, the window, the count and which bucket was hit
+    are all the shape of the control. The wait is in the header,
+    which is where a client should read it from.
+    """
+
+    limits(refund_payment_rate_ceiling=1)
+
+    payment_id = make_payment()
+
+    _fill_bucket(
+        migrator_engine,
+        tenants.primary.organization_id,
+        scope="refund_payment",
+        subject=payment_id,
+        count=1,
+    )
+
+    refused = _refund(client, keys.full, payment_id)
+
+    assert refused.status_code == 429, refused.text
+
+    body = refused.text.lower()
+
+    for leak in (
+        "refund_payment",
+        "refund_org",
+        "refund_actor",
+        "refund_denied",
+        "ceiling",
+        "window",
+        "bucket",
+        "quota",
+    ):
+        assert leak not in body, f"{leak!r} leaked into a 429"
+
+
+# ---------------------------------------------------------------
+# Independence and isolation
+# ---------------------------------------------------------------
+
+
+def test_two_payments_have_independent_quotas(
+    client, keys, make_payment, limits
+):
+    limits(refund_payment_rate_ceiling=1)
+
+    first = make_payment()
+    second = make_payment()
+
+    assert _refund(client, keys.full, first).status_code == 201
+    assert _refund(client, keys.full, first).status_code == 429
+
+    # A different payment, same tenant, same key: its own bucket.
+    assert _refund(client, keys.full, second).status_code == 201
+
+
+def test_two_merchants_have_independent_quotas(
+    client, keys, make_payment, limits, tenants
+):
+    """One tenant exhausting its quota must not throttle another.
+
+    The organization comes from the authenticated principal, so
+    this is also the tenant-isolation property: a limiter keyed on
+    a request-supplied organization would let one merchant deny
+    another.
+    """
+
+    limits(refund_org_rate_ceiling=1)
+
+    mine = make_payment(tenant=tenants.primary)
+    theirs = make_payment(tenant=tenants.other)
+
+    assert _refund(client, keys.full, mine).status_code == 201
+    assert _refund(client, keys.full, mine).status_code == 429
+
+    # The other tenant is untouched.
+    assert _refund(client, keys.other, theirs).status_code == 201
+
+
+def test_limiter_state_is_confined_to_its_tenant(
+    client, keys, make_payment, limits, migrator_engine, tenants
+):
+    """The limiter's own rows are under the tenant policy, so a
+    decision can neither be made from nor leak another tenant's
+    traffic.
+    """
+
+    limits(refund_org_rate_ceiling=50)
+
+    mine = make_payment(tenant=tenants.primary)
+    theirs = make_payment(tenant=tenants.other)
+
+    assert _refund(client, keys.full, mine).status_code == 201
+    assert _refund(client, keys.other, theirs).status_code == 201
+
+    ours = _throttle_rows(
+        migrator_engine, tenants.primary.organization_id
+    )
+    others = _throttle_rows(
+        migrator_engine, tenants.other.organization_id
+    )
+
+    assert ours, "the primary tenant recorded nothing"
+    assert others, "the other tenant recorded nothing"
+
+    # Every subject in our rows is ours: our org, our key, our
+    # payment. None of theirs.
+    our_subjects = {row["subject"] for row in ours}
+
+    assert str(tenants.other.organization_id) not in our_subjects
+    assert str(theirs) not in our_subjects
+
+
+def test_one_credential_is_bounded_more_tightly_than_its_tenant(
+    client, keys, make_payment, limits
+):
+    """The unit of compromise is a credential.
+
+    The actor ceiling is reached while the organization ceiling
+    still has room, so this traffic is refused by the credential
+    bucket and would be admitted without it.
+    """
+
+    limits(
+        refund_org_rate_ceiling=50,
+        refund_actor_rate_ceiling=1,
+        refund_payment_rate_ceiling=50,
+    )
+
+    first = make_payment()
+    second = make_payment()
+
+    assert _refund(client, keys.full, first).status_code == 201
+
+    # A different payment, so neither the payment bucket nor the
+    # organization bucket is responsible.
+    refused = _refund(client, keys.full, second)
+
+    assert refused.status_code == 429, refused.text
+
+
+# ---------------------------------------------------------------
+# Idempotency
+# ---------------------------------------------------------------
+
+
+def test_an_idempotent_replay_consumes_capacity(
+    client, keys, make_payment, limits, migrator_engine
+):
+    """Deliberate, and documented in the API reference.
+
+    A limiter placed after the replay lookup is trivially
+    bypassed: one valid key plus one completed refund would buy
+    unlimited requests. So a replay counts.
+
+    The replay still returns the original refund rather than
+    making a second one, which is the property that actually
+    matters, and it is asserted here too.
+    """
+
+    limits(refund_payment_rate_ceiling=2)
+
+    payment_id = make_payment()
+    key = _key("replay-cost")
+
+    first = _refund(
+        client, keys.full, payment_id, idempotency_key=key
+    )
+
+    assert first.status_code == 201, first.text
+
+    replay = _refund(
+        client, keys.full, payment_id, idempotency_key=key
+    )
+
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["id"] == first.json()["id"]
+
+    # Third request: the ceiling is reached, replay or not.
+    refused = _refund(
+        client, keys.full, payment_id, idempotency_key=key
+    )
+
+    assert refused.status_code == 429, refused.text
+
+    # And exactly one refund exists, throughout.
+    assert len(_refund_rows(migrator_engine, payment_id)) == 1
+
+
+def test_throttling_does_not_disturb_an_earlier_refund(
+    client, keys, make_payment, limits, migrator_engine
+):
+    limits(refund_payment_rate_ceiling=1)
+
+    payment_id = make_payment()
+
+    created = _refund(client, keys.full, payment_id)
+
+    assert created.status_code == 201, created.text
+
+    assert _refund(client, keys.full, payment_id).status_code == 429
+
+    # The refund that succeeded is untouched and still readable.
+    fetched = client.get(
+        f"{API}/refunds/{created.json()['id']}",
+        headers=_auth(keys.full),
+    )
+
+    assert fetched.status_code == 200, fetched.text
+    assert (
+        fetched.json()["amount_minor_units"]
+        == created.json()["amount_minor_units"]
+    )
+    assert (
+        _refunded_total(migrator_engine, payment_id) == 1_000_000
+    )
+
+
+# ---------------------------------------------------------------
+# Abuse: repeated refusals
+# ---------------------------------------------------------------
+
+
+def test_repeated_refusals_are_counted_against_the_probing_bucket(
+    client, keys, make_payment, limits, migrator_engine, tenants
+):
+    """A caller discovering which payments exist by guessing
+    produces refusals and nothing else, which is a shape
+    legitimate traffic does not have.
+    """
+
+    limits(refund_denied_rate_ceiling=50)
+
+    payment_id = make_payment()
+
+    # Over the balance: refused by policy, after the limiter
+    # admitted the request.
+    for _ in range(3):
+        refused = _refund(
+            client,
+            keys.full,
+            payment_id,
+            body=_body(amount_minor_units=CAPTURED + 1),
+        )
+
+        assert refused.status_code == 409, refused.text
+
+    rows = _throttle_rows(
+        migrator_engine,
+        tenants.primary.organization_id,
+        scope="refund_denied",
+    )
+
+    assert len(rows) == 3
+
+
+def test_too_many_refusals_are_throttled(
+    client, keys, make_payment, limits
+):
+    limits(
+        refund_denied_rate_ceiling=2,
+        refund_org_rate_ceiling=50,
+        refund_actor_rate_ceiling=50,
+        refund_payment_rate_ceiling=50,
+    )
+
+    payment_id = make_payment()
+
+    over = _body(amount_minor_units=CAPTURED + 1)
+
+    # The denied bucket is READ on the request path and WRITTEN
+    # only by the refusal path, so unlike the other three its
+    # count is of PRIOR refusals and does not include the
+    # request being decided. Three refusals put the count past a
+    # ceiling of two.
+    for _ in range(3):
+        refused = _refund(
+            client, keys.full, payment_id, body=over
+        )
+
+        assert refused.status_code == 409, refused.text
+
+    # Now any further request is turned away before it is even
+    # evaluated.
+    throttled = _refund(client, keys.full, payment_id)
+
+    assert throttled.status_code == 429, throttled.text
+
+
+def test_a_refusal_at_the_edge_is_not_counted_as_a_denial(
+    client, keys, make_payment, limits, migrator_engine, tenants
+):
+    """A request pydantic never let through did not reach the
+    service, so it is not a refund denial and must not fill the
+    probing bucket. Otherwise one malformed field would throttle a
+    client out of a working integration.
+    """
+
+    limits(refund_denied_rate_ceiling=50)
+
+    payment_id = make_payment()
+
+    refused = _refund(
+        client,
+        keys.full,
+        payment_id,
+        body=_body(reason="not-a-reason"),
+    )
+
+    assert refused.status_code == 422, refused.text
+
+    assert (
+        _throttle_rows(
+            migrator_engine,
+            tenants.primary.organization_id,
+            scope="refund_denied",
+        )
+        == []
+    )
+
+
+# ---------------------------------------------------------------
+# The limiter's own failure
+# ---------------------------------------------------------------
+
+
+def test_a_limiter_failure_refuses_the_refund(
+    client, keys, make_payment, migrator_engine, monkeypatch
+):
+    """Fail closed, and the trade-off is deliberate.
+
+    A limiter outage becomes a refund outage, which is a real
+    cost. The alternative is an unmetered money-moving endpoint
+    during a database incident -- precisely when a leaked
+    credential is most valuable. OWASP's DoS cheat sheet takes no
+    position on this; the choice is recorded in
+    `docs/security/PHASE_7G_18_RATE_LIMITING_REPORT.md` section
+    4.6.
+    """
+
+    payment_id = make_payment()
+
+    def broken(*args, **kwargs):
+        raise SQLAlchemyError("the limiter table is unreachable")
+
+    monkeypatch.setattr(
+        throttle_service, "observe_bucket", broken
+    )
+
+    response = _refund(client, keys.full, payment_id)
+
+    assert response.status_code == 503, response.text
+    assert _code(response) == "unavailable"
+
+    # Nothing moved, and nothing was reserved.
+    assert _refunded_total(migrator_engine, payment_id) == 0
+    assert _refund_rows(migrator_engine, payment_id) == []
+
+
+def test_a_limiter_failure_leaks_no_internal_detail(
+    lenient_client, keys, make_payment, monkeypatch
+):
+    payment_id = make_payment()
+
+    def broken(*args, **kwargs):
+        raise SQLAlchemyError(
+            "connection to server at 127.0.0.1 port 55434 failed"
+        )
+
+    monkeypatch.setattr(
+        throttle_service, "observe_bucket", broken
+    )
+
+    response = _refund(lenient_client, keys.full, payment_id)
+
+    assert response.status_code == 503, response.text
+
+    body = response.text.lower()
+
+    for leak in (
+        "traceback",
+        "sqlalchemy",
+        "psycopg",
+        "refund_throttle_attempts",
+        "127.0.0.1",
+        "55434",
+        "unreachable",
+        "connection to server",
+    ):
+        assert leak not in body, f"{leak!r} leaked into a 503"
+
+
+def test_the_limiter_can_be_switched_off_deliberately(
+    client,
+    keys,
+    make_payment,
+    monkeypatch,
+    refund_settings,
+    migrator_engine,
+    tenants,
+):
+    """Switchable for an operational incident, exactly as
+    `sandbox_refunds_enabled` is -- and off means unmetered, so
+    the event and the metric exist to make that visible rather
+    than silent.
+    """
+
+    monkeypatch.setattr(
+        throttle_service,
+        "get_settings",
+        lambda: _Shim(
+            refund_settings,
+            refund_rate_limit_enabled=False,
+            refund_payment_rate_ceiling=1,
+        ),
+    )
+
+    payment_id = make_payment()
+
+    # The ceiling is one, so with the limiter on the second
+    # request would be refused. It is off, so both are admitted.
+    assert _refund(client, keys.full, payment_id).status_code == 201
+    assert _refund(client, keys.full, payment_id).status_code == 201
+
+    # And nothing was recorded, because nothing was measured.
+    assert (
+        _throttle_rows(
+            migrator_engine, tenants.primary.organization_id
+        )
+        == []
+    )

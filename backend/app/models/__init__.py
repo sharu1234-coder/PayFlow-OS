@@ -56,6 +56,12 @@ from app.models.refunds import PaymentRefund
 # audit_events, which stays append-only and unreadable.
 from app.models.login_throttle import LoginThrottleAttempt
 
+# Refund rate-limiter state. Phase 7G.18, gap G29. Modelled on
+# the login limiter, with organization_id added so the limiter's
+# own state sits under the same tenant policy as the refunds it
+# protects.
+from app.models.refund_throttle import RefundThrottleAttempt
+
 # The payment-domain audit trail. Deliberately separate from
 # audit_events, which stays append-only and unreadable; see
 # app/models/payment_audit.py for the five measured reasons.
