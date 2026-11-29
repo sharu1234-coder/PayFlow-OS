@@ -194,14 +194,39 @@ configuration with a default.
 | `refund_payment` | `attempt_id` | every refund request against one payment | 60 s | 5 | Repeated attempts on one payment — the 7G.17A unresolved-balance amplification |
 | `refund_denied` | `organization_id` | **only refused** requests | 300 s | 10 | Probing and enumeration |
 
-**These numbers are PayFlow's own.** No provider documents a refund
-rate limit, and this report does not claim one does. The defaults are
-set for interactive and small-batch use: a merchant refunding by hand
-does a handful per minute, and a caller that needs more should be told
-to slow down rather than be silently throttled into an inconsistent
-retry loop. They are configuration precisely because a larger merchant
-will need them raised, and raising them is an operational decision, not
-a code change.
+**These numbers are PayFlow's own**, and they are not an imitation of
+anyone's policy. The defaults are set for interactive and small-batch
+use: a merchant refunding by hand does a handful per minute, and a
+caller that needs more should be told to slow down rather than be
+silently throttled into an inconsistent retry loop. They are
+configuration precisely because a larger merchant will need them
+raised, and raising them is an operational decision, not a code
+change.
+
+> **CORRECTION, 2026-11-30 (Phase 7G.19 Step A).** This paragraph
+> originally read "No provider documents a refund rate limit." **That
+> claim was false.** Cashfree documents one: for the endpoint it names
+> **"Initiate Refund"**, the published production limit is **100
+> requests per minute**, with a "Rate limit type" of **"Account"**;
+> the sandbox figure for the same endpoint is **30 per minute,
+> Account**. Source:
+> `https://www.cashfree.com/docs/api-reference/payments/rate-limits.md`,
+> accessed 2026-11-30, HTTP 200. The page carries no publication or
+> last-updated date.
+>
+> The scope of that figure is exactly what the source supports and no
+> wider: it is **one provider, one named endpoint, keyed on the
+> account, with separate production and sandbox values.** It is not a
+> per-credential limit, not a cross-provider norm, and not an
+> industry standard. Of the four providers read, Stripe publishes
+> general limits but nothing refund-specific, PayPal states "While we
+> do not publish a rate limiting policy", and no published Razorpay
+> figure was found.
+>
+> PayFlow's `refund_org` default of 20 per minute is therefore **five
+> times tighter** than the one published comparable figure. See
+> §12.3 and `docs/security/PHASE_7G_19_RESEARCH_AND_PLAN.md` §1 for
+> how the error was made and why it was not caught in 7G.17A.
 
 `refund_actor` is deliberately **tighter** than `refund_org`: the unit
 of compromise is a credential, not a tenant, and a tenant with several
@@ -647,17 +672,40 @@ half-built as a per-process counter wearing a global label.
 per-tenant and per-credential bounds as the limit of what this
 control does.
 
-### 12.3 The default limits are judgement, not evidence
+### 12.3 The default limits are judgement, with one evidence anchor
 
 20/min per account, 10/min per credential, 5/min per payment, 10
-refusals per 5 minutes. **No provider documents a refund rate
-limit**, so these are not derived from anyone's practice. They
-suit interactive and small-batch use, and a merchant running a
-nightly refund batch will hit the account limit.
+refusals per 5 minutes. They suit interactive and small-batch
+use, and a merchant running a nightly refund batch will hit the
+account limit.
 
 **What I need:** whether these are right for the merchants you
 have in mind, or whether the defaults should start higher and be
 tightened operationally.
+
+> **CORRECTION, 2026-11-30 (Phase 7G.19 Step A).** This section
+> originally read "**No provider documents a refund rate limit**,
+> so these are not derived from anyone's practice." **The first
+> half was false.** Cashfree publishes, for its **"Initiate
+> Refund"** endpoint, **100 requests per minute** in production
+> with a "Rate limit type" of **"Account"** (sandbox: **30 per
+> minute, Account**). Source:
+> `https://www.cashfree.com/docs/api-reference/payments/rate-limits.md`,
+> accessed 2026-11-30, HTTP 200; the page carries no publication
+> date.
+>
+> The second half of the sentence stands: PayFlow's numbers were
+> **not** derived from that figure, because it was not known when
+> they were chosen. They remain judgement. What changes is that
+> the judgement can now be compared against one published figure
+> — and PayFlow is **five times tighter** than it.
+>
+> Claimed no more widely than the source supports: one provider,
+> one named endpoint, account-keyed, with distinct production and
+> sandbox values. Stripe publishes general limits (100 req/s live,
+> 25 req/s sandbox, 25 req/s per endpoint by default) but nothing
+> refund-specific; PayPal states "While we do not publish a rate
+> limiting policy"; no published Razorpay figure was found.
 
 ### 12.4 Fail closed is an availability trade-off
 

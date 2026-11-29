@@ -25,13 +25,37 @@ genuinely per-process: ``plan_rate_limit`` in
 ``webhook_ingestion_policy`` is unchanged and still guards the
 webhook route.
 
-**The ceilings here are PayFlow's own.** No payment provider
-documents a refund rate limit -- Stripe, Razorpay, Cashfree and
-PayPal were all read for Phase 7G.17A and none states one -- so
-nothing in this module is an imitation of a provider's policy.
-They are set for interactive and small-batch use and are
-configuration precisely because a larger merchant will need them
-raised.
+**The ceilings here are PayFlow's own**, and nothing in this
+module imitates a provider's policy.
+
+Corrected 2026-11-30, Phase 7G.19 Step A: this docstring
+previously claimed that "no payment provider documents a refund
+rate limit -- Stripe, Razorpay, Cashfree and PayPal were all read
+for Phase 7G.17A and none states one". **That was wrong, and it
+named Cashfree among the providers said to publish nothing.**
+Cashfree documents, for the endpoint it calls "Initiate Refund",
+a published production limit of **100 requests per minute** with
+a "Rate limit type" of "Account", and **30 per minute** in
+sandbox. Source:
+``https://www.cashfree.com/docs/api-reference/payments/rate-limits.md``
+accessed 2026-11-30. Phase 7G.17A read Cashfree's refund API
+documentation but not its rate-limits page, which lives under
+``api-reference/payments/`` and is not linked from the refund
+endpoint reference.
+
+That figure is one provider, one named endpoint, keyed on the
+account, with separate production and sandbox values. It is not a
+per-credential limit and not a cross-provider norm. Stripe
+publishes general limits but nothing refund-specific; PayPal
+states that it does not publish a rate-limiting policy; no
+published Razorpay figure was found.
+
+The ceilings below were chosen before that figure was known and
+are unchanged by it. They remain judgement, set for interactive
+and small-batch use, and configuration precisely because a larger
+merchant will need them raised. For reference, ``refund_org`` at
+20 per minute is five times tighter than Cashfree's published
+account figure.
 """
 
 from __future__ import annotations

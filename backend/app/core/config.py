@@ -47,11 +47,24 @@ class Settings(BaseSettings):
     # recorded as an event and a metric, never silently.
     refund_rate_limit_enabled: bool = True
 
-    # Ceilings and windows per bucket. PayFlow's own numbers: no
-    # provider documents a refund rate limit. Defaults suit
+    # Ceilings and windows per bucket. PayFlow's own numbers, not
+    # an imitation of a provider's policy. Defaults suit
     # interactive and small-batch use and are expected to be
     # raised for a larger merchant, which is an operational
     # change rather than a code one.
+    #
+    # Corrected 2026-11-30 (Phase 7G.19 Step A): this comment
+    # previously said "no provider documents a refund rate
+    # limit". That was false. Cashfree publishes 100 requests per
+    # minute, type "Account", for its "Initiate Refund" endpoint
+    # (30 per minute in sandbox):
+    # https://www.cashfree.com/docs/api-reference/payments/rate-limits.md
+    # accessed 2026-11-30. That is one provider, one named
+    # endpoint, account-keyed -- not a per-credential limit and
+    # not a cross-provider norm. The defaults below predate the
+    # finding and are unchanged by it; `refund_org_rate_ceiling`
+    # is five times tighter than Cashfree's published figure. See
+    # app/payments/refund_rate_policy.py for the full record.
     #
     # The names are read by `refund_rate_policy.rules_from_
     # settings` as f"{scope}_rate_window_seconds" and
