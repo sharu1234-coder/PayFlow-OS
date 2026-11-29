@@ -854,6 +854,14 @@ limit, and both are deliberately described in
 rather than a substitute. This is now the largest single gap
 before any live environment.
 
+**Confirmed by Phase 7G.17A.** OWASP API4:2023, read for that
+phase, asks for a limit on "how often a client can interact with
+the API within a defined timeframe", "fine tuned based on the
+business needs. Some API Endpoints might require stricter
+policies." The refund endpoint is such an endpoint and has no
+limit. With the Phase 7G.17A defect closed, this is the largest
+remaining externally reachable risk on the refund surface.
+
 **Remediation.** The shared, durable counter store this needs
 already exists in shape: `payflow.login_throttle_attempts`, added
 in Phase 7G.9, is a tenant-scoped, prune-by-operator counter
@@ -914,6 +922,34 @@ and its default scenario settles in the same call.
 `provider_event_inbox` — which already accepts them — into
 `settle_refund`. The privilege and the policy both exist, so this
 is wiring. **Dependencies:** none. **Complexity: S.**
+
+**Extended 2026-11-29 (Phase 7G.17A).** A second, related gap,
+found by measurement rather than reading. An *unresolved* refund
+is held per **idempotency key**, not per payment:
+`_reservation` in `app/services/refunds.py` looks up
+`(organization_id, operation, idempotency_key)`, so a second
+request with a *different* key does not find the flagged
+reservation. It opens its own, reserves again, and holds again.
+Measured against the attested lab: two unresolved requests with
+different keys left `refunded_minor_units` at 2,000,000 with zero
+ledger rows and two reservations at `requires_reconciliation`.
+
+This is fail-closed and defensible — each request is a distinct
+instruction and each may have moved money, so each one's balance
+is held. It is, however, **narrower than the message the API
+published**, which claimed "No further refund will be accepted
+until it is resolved". That wording was corrected in Phase
+7G.17A; the behaviour was not changed, because when a refund is
+refused is a money-path decision and that phase was scoped to
+coverage. Pinned by
+`test_a_new_key_after_an_unresolved_refund_holds_more`, so
+widening the guarantee to the payment will fail a test and be
+visible.
+
+**Remediation (both halves).** Wire `refund.*` settlement as
+above, and decide whether an unresolved refund should block the
+payment rather than the key. **Complexity: S** for the wiring,
+**S** for the block.
 
 #### G32. Refunds are unreachable from the dashboard — NOT IMPLEMENTED
 

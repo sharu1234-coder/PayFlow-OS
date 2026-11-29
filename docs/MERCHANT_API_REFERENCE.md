@@ -572,6 +572,13 @@ Content-Type: application/json
 refused, because this value is rendered on a page and read back
 in an audit trail.
 
+The refusal is a `422` and it happens before anything else: no
+balance is reserved and the provider is never asked. Until Phase
+7G.17A this was enforced only by a database constraint reached
+after the provider call, which answered `503`; if you integrated
+against that behaviour, the status for an unrecognised reason has
+changed.
+
 `status` is `pending`, `succeeded` or `failed`. A `pending`
 refund has been accepted by the provider and not yet settled;
 poll `GET /refunds/{id}` rather than refunding again.
@@ -666,9 +673,10 @@ refunded twice.
 | `refund_limit_reached` | 409 | 32 refunds already on this payment |
 | `idempotency_key_reused` | 409 | Same key, different body |
 | `refund_in_progress` | 409 | Another refund is in flight |
-| `refund_requires_reconciliation` | 409 | An earlier refund's outcome is unknown and held |
+| `refund_requires_reconciliation` | 409 | This key's refund outcome is unknown and held; it will be reconciled |
 | `refund_unresolved` | 503 | This refund's outcome is unknown and held |
 | `refund_not_found` | 404 | No such refund in this account |
+| `reason_not_recognised` | 422 | `reason` is not one of the six documented values |
 | `unavailable` | 503 | Refunds are switched off, or no active provider |
 
 ### Sandbox

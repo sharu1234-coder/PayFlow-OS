@@ -129,6 +129,7 @@ from app.payments.refund_policy import (
     plan_refund,
     plan_refund_transition,
     refundable_balance,
+    validate_refund_reason,
 )
 from app.services import payment_audit
 from app.services.payment_principals import (
@@ -966,6 +967,15 @@ def request_refund(
     )
 
     try:
+        # The reason first: it is a request-shape problem, and
+        # it is checked here rather than at the INSERT because
+        # the INSERT happens in phase three -- after the
+        # reservation has committed and after the provider has
+        # been called. Before Phase 7G.17A a free-text reason
+        # reserved balance, moved money at the provider, wrote
+        # no ledger row, and surfaced as 503 `unavailable`.
+        validate_refund_reason(reason)
+
         plan = plan_refund(
             attempt=snapshot,
             amount_minor_units=amount_minor_units,

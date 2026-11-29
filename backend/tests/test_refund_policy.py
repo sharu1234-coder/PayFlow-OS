@@ -34,6 +34,7 @@ from app.payments.refund_policy import (
     MAX_REFUNDS_PER_ATTEMPT,
     MIN_REFUND_MINOR_UNITS,
     REFUNDABLE_ATTEMPT_STATE,
+    REFUND_REASON_VALUES,
     REFUND_REFERENCE_PATTERN,
     REFUND_TERMINAL_STATES,
     AttemptRefundSnapshot,
@@ -50,6 +51,7 @@ from app.payments.refund_policy import (
     refund_status_values,
     refund_terminal,
     refundable_balance,
+    validate_refund_reason,
 )
 
 
@@ -497,7 +499,96 @@ def test_the_status_vocabulary_is_identical_everywhere():
 
 
 def test_the_reason_vocabulary_is_identical():
+    """Three declarations, one vocabulary.
+
+    Policy, model and migration each name the reasons. Before
+    Phase 7G.17A only the last two existed and nothing compared
+    them to a check performed before the INSERT, which is how a
+    free-text reason reached the provider. The three-way equality
+    is what stops them drifting now that a refusal depends on the
+    first one.
+    """
+
     assert REFUND_REASONS == migration.REFUND_REASONS
+    assert REFUND_REASON_VALUES == migration.REFUND_REASONS
+    assert REFUND_REASON_VALUES == REFUND_REASONS
+
+    # Spelled out once, so a silent edit to all three at the
+    # same time still fails.
+    assert REFUND_REASON_VALUES == (
+        "requested_by_customer",
+        "duplicate",
+        "fraudulent",
+        "order_cancelled",
+        "service_not_delivered",
+        "other",
+    )
+
+
+@pytest.mark.parametrize("reason", list(REFUND_REASON_VALUES))
+def test_every_documented_reason_validates(reason):
+    assert validate_refund_reason(reason) == reason
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "",
+        "REQUESTED_BY_CUSTOMER",
+        "requested_by_customer ",
+        "requested-by-customer",
+        "because the customer shouted at me",
+        "other; DROP TABLE payflow.payment_refunds",
+        "null",
+    ],
+)
+def test_an_unrecognised_reason_is_refused(reason):
+    """Refused, with a stable code, before anything moves.
+
+    The database CHECK would also refuse every one of these --
+    but only at the INSERT, which happens after the reservation
+    has committed and after the provider has been asked to move
+    money. That is the defect Phase 7G.17A fixed, and these are
+    the values that reach it.
+    """
+
+    with pytest.raises(RefundRefused) as caught:
+        validate_refund_reason(reason)
+
+    assert (
+        caught.value.refusal
+        is RefundRefusal.REASON_NOT_RECOGNISED
+    )
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [None, 0, 1, True, False, b"duplicate", ["duplicate"]],
+)
+def test_a_reason_of_the_wrong_type_is_refused(reason):
+    """Refused, not coerced. ``str(True)`` is not a reason."""
+
+    with pytest.raises(RefundRefused) as caught:
+        validate_refund_reason(reason)
+
+    assert (
+        caught.value.refusal
+        is RefundRefusal.REASON_NOT_RECOGNISED
+    )
+
+
+def test_the_reason_refusal_is_a_published_api_code():
+    """Every refusal the policy can raise must be publishable.
+
+    A refusal whose code the HTTP layer does not know becomes
+    ``invalid_request``, which would turn a precise answer into a
+    vague one.
+    """
+
+    from app.api.merchant_api import CODES
+
+    for refusal in RefundRefusal:
+        assert refusal.value in CODES, refusal.value
 
 
 def test_the_request_channels_are_identical():

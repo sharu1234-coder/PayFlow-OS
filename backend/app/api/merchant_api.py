@@ -87,6 +87,8 @@ from app.api.merchant_auth import require_api_scope
 from app.core import metrics
 from app.core.config import get_settings
 from app.credentials.api_key_policy import MerchantApiPrincipal
+from typing import Literal
+
 from app.payments.checkout_policy import (
     DEFAULT_LIFETIME_MINUTES,
     MAX_LIFETIME_MINUTES,
@@ -95,6 +97,7 @@ from app.payments.checkout_policy import (
 )
 from app.models.payments import PaymentAttempt, PaymentOrder
 from app.payments.refund_policy import (
+    REFUND_REASON_VALUES,
     RefundRefused,
     derive_refund_posture,
     refundable_balance,
@@ -201,14 +204,18 @@ CODES = {
         "balance. Re-read the payment and try again."
     ),
     "refund_requires_reconciliation": (
-        "A previous refund for this payment has an unknown "
-        "outcome and is being held deliberately. No further "
-        "refund will be accepted until it is resolved."
+        "This refund's outcome is unknown and the amount is "
+        "held deliberately. Retrying with this key will not "
+        "make it again; it will be reconciled."
     ),
     "refund_unresolved": (
         "The provider did not confirm this refund. It may or "
         "may not have been made; the balance is held and the "
         "refund will be reconciled. Do not retry with a new key."
+    ),
+    "reason_not_recognised": (
+        "The refund reason is not one this platform accepts. "
+        "Use one of the documented values."
     ),
 }
 
@@ -429,11 +436,21 @@ class RefundRequest(BaseModel):
         ),
     )
 
-    reason: str = Field(
+    # A closed vocabulary, so pydantic refuses an unknown value
+    # with 422 before any database work and before the provider
+    # is called. It is NOT merely documentation: `payment_refunds`
+    # holds CHECK (reason IN (...)), and until Phase 7G.17A that
+    # CHECK was the only thing enforcing it -- reached in phase
+    # three, after the reservation had committed and after the
+    # provider had been asked to move money. The vocabulary is
+    # spelled once, in policy, and unpacked here so the edge and
+    # the ledger cannot drift apart.
+    reason: Literal[*REFUND_REASON_VALUES] = Field(
         description=(
             "Why you are refunding. One of: "
             "requested_by_customer, duplicate, fraudulent, "
-            "order_cancelled, service_not_delivered, other."
+            "order_cancelled, service_not_delivered, other. "
+            "Free text is refused."
         ),
     )
 

@@ -284,6 +284,11 @@ jobs:
           PAYFLOW_CHECKOUT_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
           # Phase 7G.17: the refund ledger. Money out.
           PAYFLOW_REFUND_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.17A: the refund HTTP API, over real ASGI
+          # with real API keys. Phase 7G.17 verified these two
+          # routes only through a session-local harness, so the
+          # endpoint that moves money out had no committed test.
+          PAYFLOW_REFUND_HTTP_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
           # Refunds are off by default and switchable
           # independently of initiation, so CI turns them on
           # explicitly rather than inheriting the default.

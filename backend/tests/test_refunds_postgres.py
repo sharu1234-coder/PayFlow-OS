@@ -21,11 +21,15 @@ owner stops every application role.
 **C.** Row-level security: a session with no tenant bound, and a
 session bound to the wrong tenant, both see nothing.
 
-**D.** The lifecycle end to end, through the real service, against
-a real payment the sandbox adapter actually made -- because a
-payment the simulator has no record of cannot be refunded, and
-seeding ``payment_attempts`` directly made it refuse with
-``INVALID_REQUEST``, correctly.
+**D.** The privilege matrix, measured from the catalogue rather
+than asserted from the migration source.
+
+The lifecycle end to end -- HTTP, a real API key, a real payment
+the sandbox adapter actually made -- is **not** here. Phase 7G.17
+described it in this docstring while leaving it in an uncommitted
+harness, which overstated what this file covers. Phase 7G.17A
+built it properly, in
+``tests/test_refund_api_http_postgres.py``.
 """
 
 import os

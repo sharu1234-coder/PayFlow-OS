@@ -134,6 +134,7 @@ class RefundRefusal(str, Enum):
     AMOUNT_BELOW_MINIMUM = "amount_below_minimum"
     AMOUNT_EXCEEDS_REFUNDABLE = "amount_exceeds_refundable"
     REFUND_LIMIT_REACHED = "refund_limit_reached"
+    REASON_NOT_RECOGNISED = "reason_not_recognised"
 
 
 class RefundOutcome(str, Enum):
@@ -173,6 +174,36 @@ INITIAL_REFUND_STATE = RefundState.PENDING
 #: Refund statuses as the database CHECK spells them.
 REFUND_STATUS_VALUES = tuple(
     state.value for state in _REFUND_PROGRESSION
+)
+
+#: Why a merchant says they are refunding. A CLOSED vocabulary.
+#:
+#: Closed for two reasons. The value is rendered on a page and
+#: read back out of an audit trail, so free text would be both a
+#: display and a retention problem; and ``payment_refunds`` holds
+#: ``CHECK (reason IN (...))``, so a value outside this set is
+#: unstorable.
+#:
+#: That second reason is why this tuple exists here, in pure
+#: policy, rather than only in the model and the migration. Until
+#: Phase 7G.17A nothing validated ``reason`` before the INSERT in
+#: phase three -- which is *after* the reservation commits and
+#: *after* the provider has been called. A free-text reason
+#: therefore reserved balance, moved money at the provider, wrote
+#: no ledger row, and answered 503. Validating here refuses the
+#: request before any of that happens.
+#:
+#: Adapted from Stripe's documented Dashboard reason list and
+#: Razorpay's ``notes``-free refund body. Stripe's own API
+#: ``reason`` parameter is not documented on its refunds page, so
+#: this vocabulary is PayFlow's, not a copy of one.
+REFUND_REASON_VALUES = (
+    "requested_by_customer",
+    "duplicate",
+    "fraudulent",
+    "order_cancelled",
+    "service_not_delivered",
+    "other",
 )
 
 
@@ -415,6 +446,35 @@ class RefundPlan:
             captured_minor_units=self.captured_minor_units,
             refunded_minor_units=self.refunded_after,
         )
+
+
+def validate_refund_reason(reason) -> str:
+    """Refuse a reason the ledger could not store.
+
+    Separate from :func:`plan_refund` on purpose. ``plan_refund``
+    answers "may this money move, and how much"; this answers
+    "is this request well formed at all", which is a different
+    question and has to be answerable without an attempt
+    snapshot.
+
+    Called by the service *before* the reservation is opened, so
+    a refusal here costs nothing and moves nothing. The HTTP
+    layer refuses the same value earlier still, at the request
+    model, so an API caller gets 422 and never reaches here;
+    this is the floor under every other caller, including the
+    dashboard surface gap G32 will fill.
+
+    ``bool`` and other non-strings are refused rather than
+    coerced: ``str(True)`` is not a refund reason.
+    """
+
+    if type(reason) is not str:
+        raise RefundRefused(RefundRefusal.REASON_NOT_RECOGNISED)
+
+    if reason not in REFUND_REASON_VALUES:
+        raise RefundRefused(RefundRefusal.REASON_NOT_RECOGNISED)
+
+    return reason
 
 
 def plan_refund(
