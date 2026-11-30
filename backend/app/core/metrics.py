@@ -604,6 +604,78 @@ REFUND_THROTTLE = counter(
     # label this must not carry.
 )
 
+SURFACE_THROTTLE = counter(
+    "payflow_surface_throttle_total",
+    "Rate-limit decisions outside refunds, by surface.",
+    {
+        # Which surface decided. Deliberately the SURFACE and
+        # not the bucket: the refund limiter publishes its scope
+        # because four buckets is a bounded, meaningful set,
+        # while this counter covers nine buckets across four
+        # surfaces and an operator's first question is always
+        # "which endpoint", never "which of the three ceilings".
+        # The bucket still reaches the logs.
+        "surface": (
+            # POST /api/v1/merchant/payment-orders
+            "order_create",
+            # POST /api/v1/merchant/checkout-sessions
+            "checkout_create",
+            # The hosted checkout, per resolved session.
+            "checkout_request",
+            # The hosted checkout, per client address, before
+            # the token is resolved. Tenant-less.
+            "checkout_source",
+        ),
+        "decision": (
+            # Admitted.
+            "allowed",
+            # A ceiling was met. Nothing was written and no
+            # provider was called.
+            "limited",
+            # The limiter could not decide, so the request was
+            # refused. ALERT ON THIS: it means the limiter is
+            # broken while the database is otherwise healthy,
+            # which is the failure Phase 7G.18's missing
+            # `.inline()` produced.
+            "unavailable",
+            # Switched off by configuration, which means
+            # unmetered. Alert on this too: it should be rare
+            # and brief.
+            "disabled",
+        ),
+    },
+    # No organization id, no key identifier, no order id, no
+    # session id, and no address or fingerprint. Every bucket
+    # subject on these surfaces is exactly the
+    # unbounded-cardinality label this must not carry, and the
+    # source fingerprint is additionally a keyed digest of
+    # personal data.
+)
+
+CHECKOUT_SESSION_REPLACEMENTS = counter(
+    "payflow_checkout_session_replacements_total",
+    "Attempts to replace an active checkout session.",
+    {
+        "outcome": (
+            # Explicit intent was given and an active session
+            # was replaced. The payer's previous link stopped
+            # working, which is what the caller asked for.
+            "replaced",
+            # An active session existed and no explicit intent
+            # was given, so the request was REFUSED and the
+            # payer's link still works. Phase 7G.19's main
+            # behavioural change.
+            "refused",
+            # Explicit intent was given but there was no active
+            # session to replace. Honoured as a plain creation.
+            "nothing_to_replace",
+            # An idempotent replay of a creation already made.
+            # No second session, and no link invalidated.
+            "replayed",
+        ),
+    },
+)
+
 CHECKOUT_PAYMENTS = counter(
     "payflow_checkout_payments_total",
     "Payment presses on the hosted checkout, by outcome.",

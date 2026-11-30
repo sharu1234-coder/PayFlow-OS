@@ -89,6 +89,81 @@ class Settings(BaseSettings):
     refund_denied_rate_window_seconds: int = 300
     refund_denied_rate_ceiling: int = 10
 
+    # Phase 7G.19, gap G29. Rate limiting for the surfaces
+    # beyond refunds.
+    #
+    # ONE SWITCH PER SURFACE rather than one global switch, so an
+    # incident on the hosted checkout does not require lifting
+    # protection from the money-moving refund path. Both default
+    # ON, for the same reason the refund switch does: a limiter
+    # that is off by default is an endpoint running unmetered.
+    order_rate_limit_enabled: bool = True
+    checkout_rate_limit_enabled: bool = True
+
+    # Payment-order creation. Below Cashfree's published 200 per
+    # minute for "Create Order"
+    # (https://www.cashfree.com/docs/api-reference/payments/rate-limits.md
+    # accessed 2026-11-30). The actor ceiling is half the
+    # organization's: the unit of compromise is a credential, not
+    # an account.
+    order_org_rate_window_seconds: int = 60
+    order_org_rate_ceiling: int = 120
+
+    order_actor_rate_window_seconds: int = 60
+    order_actor_rate_ceiling: int = 60
+
+    # Refusals only. Longer window, because probing is patient.
+    order_denied_rate_window_seconds: int = 300
+    order_denied_rate_ceiling: int = 20
+
+    # Checkout-session creation. Tracks order creation, because a
+    # session normally follows an order.
+    checkout_create_org_rate_window_seconds: int = 60
+    checkout_create_org_rate_ceiling: int = 120
+
+    checkout_create_actor_rate_window_seconds: int = 60
+    checkout_create_actor_rate_ceiling: int = 60
+
+    # The tightest ceiling in the system, and per ORDER rather
+    # than per account. Bounds how often one order's checkout
+    # link can be re-minted at all.
+    checkout_create_order_rate_window_seconds: int = 60
+    checkout_create_order_rate_ceiling: int = 5
+
+    # The hosted checkout, per resolved session.
+    #
+    # DO NOT LOWER THIS BELOW 30. app/web/script.py polls the
+    # status endpoint every 2500 ms up to 48 times, which is 24
+    # requests per minute from one open page, and a payer who
+    # reloads mid-poll starts a second count against the same
+    # session. A ceiling at or below 24 would make the product
+    # throttle its own client. 60 is 2.5x the designed rate.
+    # `surface_rate_policy.CHECKOUT_REQUEST_CEILING_FLOOR` pins
+    # the floor and a test asserts it.
+    checkout_request_session_rate_window_seconds: int = 60
+    checkout_request_session_rate_ceiling: int = 60
+
+    # The hosted checkout, per client address, across the page,
+    # the status poll and the pay press together. Above
+    # Cashfree's 100 per minute IP-keyed "Pay Order", because
+    # this one figure covers three routes rather than one action.
+    #
+    # Sized generously on purpose: a NAT'd office or a mobile
+    # carrier gateway puts many real payers behind one address,
+    # and a per-source ceiling tight enough to stop an attacker
+    # is tight enough to break them. The per-session ceiling
+    # above is the one meant to bind.
+    checkout_source_rate_window_seconds: int = 60
+    checkout_source_rate_ceiling: int = 120
+
+    # Checkout tokens that do NOT resolve, per client address.
+    # This bounds database read cost, not token secrecy: a
+    # checkout token is 32 CSPRNG bytes and only its SHA-256 is
+    # stored, so enumeration is not a credible path to a valid
+    # token.
+    checkout_unresolved_rate_window_seconds: int = 300
+    checkout_unresolved_rate_ceiling: int = 30
+
     # Provider credential encryption keys and the webhook
     # verifier's database URLs are deliberately NOT declared
     # here. They live on VerifierSettings in

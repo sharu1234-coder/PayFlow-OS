@@ -7,7 +7,7 @@ the protected development database.
 Every assertion here asks PostgreSQL, as ``payflow_runtime``
 itself wherever possible, rather than reading the migration
 source. The migration's rendered SQL is proved offline in
-tests/test_login_throttle_store_migration.py.
+tests/test_source_throttle_store_migration.py.
 
 What is established here:
 
@@ -59,11 +59,11 @@ from app.api.dependencies import get_db
 from app.core.security import hash_password
 from app.main import app
 from app.models import User
-from app.models.login_throttle import (
+from app.models.source_throttle import (
     IDENTIFIER_SCOPE,
     SOURCE_SCOPE,
 )
-from app.services import login_throttle_store as store
+from app.services import source_throttle_store as store
 from app.services.login_source_throttle import (
     SOURCE_ATTEMPT_LIMIT,
     source_fingerprint,
@@ -85,7 +85,7 @@ from tests import _migration_head as head
 SELECTOR_VAR = "PAYFLOW_THROTTLE_PRIVILEGE_TEST_DB"
 
 SCHEMA = "payflow"
-TABLE = "login_throttle_attempts"
+TABLE = "source_throttle_attempts"
 QUALIFIED = f"{SCHEMA}.{TABLE}"
 AUDIT = f"{SCHEMA}.audit_events"
 
@@ -1317,6 +1317,9 @@ def test_a_counter_store_failure_does_not_bypass_the_limiter(
 
             for forbidden in (
                 "counter store down",
+                "source_throttle_attempts",
+                # The pre-Phase-7G.19 name, kept so a stale
+                # string anywhere would still fail this.
                 "login_throttle_attempts",
                 "permission denied",
                 "payflow_runtime",

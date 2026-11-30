@@ -909,6 +909,65 @@ control that reads as protection and is not. **Dependencies:** G2
 for a proxy, or one reviewed migration for the store.
 **Complexity: M.**
 
+**NARROWED FURTHER, STILL NOT CLOSED, by Phase 7G.19.** The three
+of the four remaining merchant-API gaps named above that could be
+covered without building a product feature are now covered:
+`POST /payment-orders`, `POST /checkout-sessions`, and the hosted
+checkout's three routes (the page, the status poll, and the pay
+press) each carry a limiter of the same shape as the refund one —
+a sliding window over an append-only table, serialized by a
+transaction-scoped advisory lock, failing closed, 429 with
+`Retry-After`, and a throttled request writes nothing and reaches
+no provider. See `PHASE_7G_19_IMPLEMENTATION_REPORT.md`.
+
+The hosted checkout needed a second table,
+`payflow.source_throttle_attempts`, because a request carrying an
+unresolvable checkout token has no tenant: `request_throttle_
+attempts` (the renamed refund table) carries `organization_id
+NOT NULL` under the tenant policy, and there is no value to put
+in that column before a token resolves. A resolved request is
+counted in the tenant-scoped table, against its session; an
+unresolved one is counted in the tenant-less table, against the
+caller's address. A real payer with a valid link never writes a
+row to the tenant-less table — that asymmetry is what bounds the
+amplification an unauthenticated counter would otherwise
+introduce, and it is pinned by a permanent test.
+
+**What is STILL not covered, and G29's title still says "any
+merchant surface" because it remains true:**
+
+- **The dashboard.** Session-authenticated and still unlimited.
+  This is the fourth gap named above, and it was not covered
+  because it is a product surface, not a security one: a limiter
+  needs an endpoint to attach to, and the dashboard's own request
+  volume (one human, clicking) is a different problem from an API
+  key's. If dashboard abuse becomes a concern, the same reusable
+  policy module applies; nothing here precludes it.
+- **Global cross-tenant burst protection.** Still not implemented,
+  for the same reason recorded in Phase 7G.18: it needs state
+  outside the tenant policy, which means a shared store, which
+  means a new dependency, which was explicitly declined again for
+  this phase. The one exception is the hosted checkout's
+  per-address bucket, which is **not** a global limit — it bounds
+  one address across tenants, not all addresses together — but it
+  is the first control in this system that is not tenant-scoped.
+- **Carding and card-cracking the hosted checkout as an oracle.**
+  Rate limiting does not address this, and this phase does not
+  claim it does. One checkout session still produces at most one
+  provider call (Phase 7G.16's own idempotency design), so testing
+  stolen card data at volume needs many sessions, which needs an
+  authenticated API key — a different attacker than the one this
+  gap describes. OWASP API6:2023's own answer to this class of
+  threat is device fingerprinting, human detection and non-human
+  pattern analysis, none of which this system has, and none of
+  which this phase built.
+- **Every merchant-API read endpoint** (`GET /account`,
+  `GET /payment-orders/{id}`, `GET /payments/{id}`,
+  `GET /checkout-sessions/{id}`, `GET /refunds/{id}`) and
+  `/health/*`. Cheap individually; unbounded in aggregate.
+- **`POST /auth/register` and `POST /auth/verify-email`.** No
+  throttle of any kind, and registration sends an outbound email.
+
 #### G30. The hosted checkout shares an origin with the dashboard — NOT IMPLEMENTED
 
 **Added 2026-11-28 (Phase 7G.16).** `/checkout/{token}` and

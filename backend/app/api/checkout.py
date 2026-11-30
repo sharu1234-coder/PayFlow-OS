@@ -97,6 +97,15 @@ from app.core import metrics
 from app.core.config import get_settings
 from app.models.identity import MerchantProfile, Organization
 from app.payments.checkout_policy import is_checkout_token
+from app.services.surface_throttle import (
+    ClientAddressUnavailable,
+    RequestRateLimited,
+    RequestThrottleUnavailable,
+    checkout_source_fingerprint,
+    enforce_checkout_request_limit,
+    enforce_checkout_source_limit,
+    record_checkout_unresolved,
+)
 from app.services.checkout_sessions import (
     CheckoutAccessDenied,
     CheckoutNotFound,
@@ -188,6 +197,158 @@ def _unavailable() -> HTMLResponse:
         checkout_pages.unavailable_page(),
         code=status.HTTP_503_SERVICE_UNAVAILABLE,
     )
+
+
+def _busy_json(retry_after: int) -> JSONResponse:
+    """The JSON twin of :func:`_busy`, for the status poll.
+
+    ``settled`` is **false**: being throttled says nothing about
+    the payment, and a client that treated 429 as a settled
+    outcome would stop polling a payment still in flight.
+    """
+
+    response = JSONResponse(
+        {"settled": False, "state": "busy"},
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+    )
+
+    response.headers["Retry-After"] = str(max(1, int(retry_after)))
+
+    return response
+
+
+def _busy(retry_after: int) -> HTMLResponse:
+    """What a throttled payer sees.
+
+    A rendered page, not a bare 429 and not JSON: the reader is a
+    person who has done nothing wrong, and the page tells them to
+    wait rather than implying their link is broken.
+
+    ``Retry-After`` is sent as well, in delay-seconds and never
+    zero, so an automated client has the standard header to obey.
+    """
+
+    response = _html(
+        checkout_pages.busy_page(),
+        code=status.HTTP_429_TOO_MANY_REQUESTS,
+    )
+
+    response.headers["Retry-After"] = str(max(1, int(retry_after)))
+
+    return response
+
+
+# ---------------------------------------------------------------
+# The two tiers of the rate limiter. Phase 7G.19.
+# ---------------------------------------------------------------
+
+#: Requests whose source address cannot be determined share ONE
+#: bucket. They are limited collectively rather than exempted,
+#: because an unknown source must not be the cheapest source --
+#: the same conclusion, and the same wording, as
+#: `app/api/provider_webhooks.py` reached for its own
+#: pre-authentication limiter.
+#: The same domain-separation label `surface_throttle` uses, so
+#: the shared-unknown bucket is derived exactly as a real
+#: address's bucket is.
+CHECKOUT_SOURCE_DOMAIN = "payflow.checkout.source.v1:"
+
+_UNKNOWN_SOURCE = chr(0) + "unknown-checkout-source"
+
+
+def _source_fingerprint(request: Request) -> str:
+    """The caller's keyed address digest, or the shared bucket.
+
+    ``request.client.host`` and nothing else. ``X-Forwarded-For``
+    is deliberately not consulted anywhere in this application:
+    it is caller-supplied, so a limiter keyed on it would be
+    bypassable by setting a header, and a bypassable limiter is
+    worse than none because it reads as coverage.
+
+    **The deployment consequence has to be stated.** Behind a
+    reverse proxy, ``request.client.host`` is the PROXY's address,
+    so every payer would share one bucket and this ceiling would
+    become an outage. A deployment behind a proxy must configure
+    trusted-proxy handling before these per-source limits mean
+    anything. Recorded in
+    `docs/security/PHASE_7G_19_IMPLEMENTATION_REPORT.md`.
+    """
+
+    host = (
+        request.client.host if request.client is not None else None
+    )
+
+    try:
+        return checkout_source_fingerprint(
+            host,
+            environment=get_settings().app_env,
+        )
+
+    except ClientAddressUnavailable:
+        return _shared_unknown_fingerprint()
+
+
+def _shared_unknown_fingerprint() -> str:
+    """One stable bucket for every caller with no usable address.
+
+    Derived under the same secret and the same domain string as a
+    real address, so it is indistinguishable in storage from any
+    other fingerprint, and it cannot collide with one: no real
+    normalized address contains a NUL byte.
+    """
+
+    secret = (
+        get_settings().login_throttle_secret.get_secret_value()
+    )
+
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        (CHECKOUT_SOURCE_DOMAIN + _UNKNOWN_SOURCE).encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+
+    return digest[:16].hex()
+
+
+def _guard_source(db: Session, request: Request) -> str:
+    """Tier one: bound requests from one address, before any
+    token lookup.
+
+    Returns the fingerprint so the caller can reuse it for the
+    unresolved bucket without deriving it twice.
+
+    Raises :class:`RequestRateLimited` or
+    :class:`RequestThrottleUnavailable`; the caller renders them,
+    because what a refusal looks like depends on whether the
+    route answers HTML or JSON.
+    """
+
+    fingerprint = _source_fingerprint(request)
+
+    enforce_checkout_source_limit(db, fingerprint=fingerprint)
+
+    return fingerprint
+
+
+def _note_unresolved(db: Session, fingerprint: str) -> None:
+    """Tier one, continued: bound tokens that do not resolve.
+
+    Called only when a token failed to resolve. Swallows every
+    limiter failure, including its own rate limit, because the
+    caller is already being shown the expired page and the two
+    outcomes MUST stay indistinguishable: a response that said
+    "that token does not exist, and you are throttled for
+    asking" would confirm the first half.
+    """
+
+    try:
+        record_checkout_unresolved(db, fingerprint=fingerprint)
+
+    except (RequestRateLimited, RequestThrottleUnavailable):
+        pass
+
+    except SQLAlchemyError:
+        db.rollback()
 
 
 # ---------------------------------------------------------------
@@ -514,29 +675,69 @@ def script_asset(request: Request) -> Response:
 )
 def checkout_page_route(
     token: str,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> Response:
-    """Render the checkout. Changes nothing.
+    """Render the checkout. Changes nothing a payer can see.
 
-    A GET on a payment surface must be safe, and this one is:
+    A GET on a payment surface must be safe, and this one still
+    is as far as the payment is concerned:
     ``resolve_checkout_session`` performs no write, so a crawler,
     a prefetcher or a link preview following a checkout URL cannot
     move a payment or expire a session.
+
+    **Phase 7G.19 does make it write a rate-limit counter**, which
+    is worth stating rather than hiding behind "GETs are safe".
+    That row is operational state, not payment state: it cannot
+    move money, change a session, or be read by any tenant. The
+    alternative -- leaving the only unauthenticated surface in
+    this process unmetered -- is worse.
     """
 
     _require_enabled()
 
     if not is_checkout_token(token):
         # Refused before any database work: an unbounded or
-        # mis-shaped path segment is not worth a query.
+        # mis-shaped path segment is not worth a query, and is
+        # not worth a limiter row either.
         return _expired()
+
+    try:
+        fingerprint = _guard_source(db, request)
+
+    except RequestRateLimited as limited:
+        return _busy(limited.retry_after_seconds)
+
+    except RequestThrottleUnavailable:
+        return _unavailable()
 
     try:
         resolved = resolve_checkout_session(db, token=token)
 
+        # Tier two, per resolved session. It commits, and it
+        # re-establishes the tenant context afterwards itself --
+        # `_render_resolved` reads more tenant-scoped rows and
+        # row-level security would correctly answer nothing with
+        # none bound. Phase 7G.17 and Phase 7G.18 each shipped a
+        # defect of that exact shape, so the re-bind lives in the
+        # limiter rather than being repeated at every call site.
+        enforce_checkout_request_limit(
+            db,
+            organization_id=resolved.organization_id,
+            session_id=resolved.session_id,
+        )
+
         return _render_resolved(db, token=token, resolved=resolved)
 
+    except RequestRateLimited as limited:
+        return _busy(limited.retry_after_seconds)
+
+    except RequestThrottleUnavailable:
+        return _unavailable()
+
     except (CheckoutNotFound, CheckoutAccessDenied):
+        _note_unresolved(db, fingerprint)
+
         return _expired()
 
     except CheckoutUnavailable:
@@ -571,6 +772,8 @@ def checkout_page_route(
 )
 def checkout_status_route(
     token: str,
+    request: Request,
+    response: Response,
     db: Session = Depends(get_db),
 ) -> Response:
     """The JSON the optional poll asks for.
@@ -580,6 +783,18 @@ def checkout_status_route(
     renders everything a payer reads, so this endpoint has no
     reason to carry payment detail -- and a response a script can
     reach is a response worth keeping dull.
+
+    **Phase 7G.19.** Rate limited per resolved session and per
+    client address. The per-session ceiling is sized ABOVE this
+    endpoint's own client: `app/web/script.py` polls every 2500
+    ms up to 48 times, which is 24 requests a minute from one
+    open page, and the ceiling is 60. A limit at or below 24
+    would have made the product throttle itself, which is why
+    that number is measured from the script rather than guessed.
+
+    A throttled poll answers 429 with ``Retry-After`` and a
+    ``state`` the script treats as "stop polling" rather than as
+    a payment outcome.
     """
 
     _require_enabled()
@@ -592,7 +807,26 @@ def checkout_status_route(
         code = status.HTTP_404_NOT_FOUND
     else:
         try:
+            fingerprint = _guard_source(db, request)
+
+        except RequestRateLimited as limited:
+            return _busy_json(limited.retry_after_seconds)
+
+        except RequestThrottleUnavailable:
+            return JSONResponse(
+                {"settled": False, "state": "unavailable"},
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        try:
             resolved = resolve_checkout_session(db, token=token)
+
+            enforce_checkout_request_limit(
+                db,
+                organization_id=resolved.organization_id,
+                session_id=resolved.session_id,
+            )
+
             view = _order_view(db, resolved)
             attempt = _latest_attempt(view)
 
@@ -607,12 +841,23 @@ def checkout_status_route(
                 "state": state,
             }
 
+        except RequestRateLimited as limited:
+            return _busy_json(limited.retry_after_seconds)
+
+        except RequestThrottleUnavailable:
+            return JSONResponse(
+                {"settled": False, "state": "unavailable"},
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
         except (
             CheckoutNotFound,
             CheckoutAccessDenied,
             PaymentStatusNotFound,
             PaymentStatusAccessDenied,
         ):
+            _note_unresolved(db, fingerprint)
+
             # A spent session is settled: the page it belongs to
             # has moved on, so the poll should stop and reload.
             payload = {"settled": True, "state": "unavailable"}
@@ -650,6 +895,7 @@ def checkout_status_route(
 )
 def checkout_pay_route(
     token: str,
+    request: Request,
     csrf_token: str = Depends(read_form_token),
     db: Session = Depends(get_db),
 ) -> Response:
@@ -673,11 +919,49 @@ def checkout_pay_route(
     if not is_checkout_token(token):
         return _expired()
 
+    # Phase 7G.19, tier one. Before the token lookup, so an
+    # address cannot grind this route for free.
+    try:
+        fingerprint = _guard_source(db, request)
+
+    except RequestRateLimited as limited:
+        return _busy(limited.retry_after_seconds)
+
+    except RequestThrottleUnavailable:
+        return _unavailable()
+
     try:
         resolved = resolve_checkout_session(db, token=token)
 
+        # Tier two. Commits, and re-binds the tenant itself
+        # before returning.
+        #
+        # Note what this does NOT bound: the number of PROVIDER
+        # calls. That is already exactly one per session, because
+        # `attempt_idempotency_key` derives a single key from the
+        # session id, so a payer pressing Pay repeatedly replays
+        # one attempt rather than making several. This ceiling
+        # bounds the database reads around it.
+        enforce_checkout_request_limit(
+            db,
+            organization_id=resolved.organization_id,
+            session_id=resolved.session_id,
+        )
+
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        return _busy(limited.retry_after_seconds)
+
+    except RequestThrottleUnavailable:
+        db.rollback()
+
+        return _unavailable()
+
     except (CheckoutNotFound, CheckoutAccessDenied):
         db.rollback()
+
+        _note_unresolved(db, fingerprint)
 
         return _expired()
 

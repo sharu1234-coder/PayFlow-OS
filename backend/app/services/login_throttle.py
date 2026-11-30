@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models import AuditEvent
-from app.services.login_throttle_store import (
+from app.services.source_throttle_store import (
     IDENTIFIER_SCOPE,
     count_recent_attempts,
     record_attempt,
@@ -20,7 +20,7 @@ FAILURE_WINDOW = timedelta(minutes=15)
 FAILED_ACTION = "identity.login_failed"
 FAILED_SUBJECT_TYPE = "login_identifier"
 
-# The bucket namespace in payflow.login_throttle_attempts. Since
+# The bucket namespace in payflow.source_throttle_attempts. Since
 # Phase 7G.10 the counter lives there rather than in
 # payflow.audit_events, which the runtime role cannot read.
 THROTTLE_SCOPE = IDENTIFIER_SCOPE

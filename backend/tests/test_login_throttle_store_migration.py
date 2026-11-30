@@ -24,37 +24,52 @@ from sqlalchemy.dialects import postgresql
 from tests._source_inspection import code_without_prose
 
 from app.core.model_base import Base
-from app.models.login_throttle import (
+from app.models.source_throttle import (
     FINGERPRINT_LENGTH,
     FINGERPRINT_PATTERN,
     IDENTIFIER_SCOPE,
     SCOPES,
     SOURCE_SCOPE,
-    LoginThrottleAttempt,
+    SourceThrottleAttempt,
 )
 from app.services import login_throttle, login_source_throttle
-from app.services import login_throttle_store as store
+from app.services import source_throttle_store as store
 
 
-QUALIFIED = "payflow.login_throttle_attempts"
+# The table's CURRENT name, for metadata lookups. Renamed in
+# Phase 7G.19 by migration c9f1d38e7b42.
+QUALIFIED = "payflow.source_throttle_attempts"
+
+# The name migration a6d1f94c73b2 created it under. This file
+# asserts the text of THAT migration, which is history and must
+# not be rewritten, so the two names are kept apart deliberately.
+MIGRATION_QUALIFIED = "payflow.login_throttle_attempts"
 
 # Any concrete instant; the statements never inline it.
 CUTOFF = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
 
 AUDIT_TABLE = "audit_events"
 
-MIGRATION_PATH = (
+VERSIONS = (
     pathlib.Path(__file__).resolve().parents[1]
     / "alembic"
     / "versions"
-    / "a6d1f94c73b2_login_throttle_store.py"
+)
+
+MIGRATION_PATH = VERSIONS / "a6d1f94c73b2_login_throttle_store.py"
+
+# Phase 7G.19 renamed the table and widened its scope CHECK. The
+# migration above created it and is history; this one performed
+# the rename and is the authority for the current names.
+RENAME_MIGRATION_PATH = (
+    VERSIONS / "c9f1d38e7b42_rename_source_throttle.py"
 )
 
 
-def load_migration():
+def load_migration(path: pathlib.Path = MIGRATION_PATH):
     spec = importlib.util.spec_from_file_location(
-        "login_throttle_store_migration",
-        MIGRATION_PATH,
+        f"{path.stem}_under_test",
+        path,
     )
 
     module = importlib.util.module_from_spec(spec)
@@ -64,6 +79,7 @@ def load_migration():
 
 
 migration = load_migration()
+rename_migration = load_migration(RENAME_MIGRATION_PATH)
 
 
 def compiled(statement) -> str:
@@ -329,7 +345,7 @@ def test_retention_statement_is_not_executed_by_the_migration():
 def test_retention_is_a_bounded_delete_on_the_new_table_only():
     statement = migration.RETENTION_STATEMENT
 
-    assert statement.startswith(f"DELETE FROM {QUALIFIED} ")
+    assert statement.startswith(f"DELETE FROM {MIGRATION_QUALIFIED} ")
     assert "occurred_at <" in statement
     assert "interval" in statement
     # An unbounded delete would discard live lockouts.
@@ -365,7 +381,7 @@ def code_without_prose_from_tree(tree) -> str:
 def test_downgrade_revokes_then_drops_only_the_new_objects():
     source = _function_code(migration.downgrade)
 
-    assert QUALIFIED in migration.revoke_statements()[0]
+    assert MIGRATION_QUALIFIED in migration.revoke_statements()[0]
 
     # The function references the module constants by name, so
     # the names are what appears in its code.
@@ -480,8 +496,34 @@ def test_fingerprint_is_a_bounded_opaque_digest():
 
 
 def test_scope_namespace_is_closed_and_matches_the_migration():
-    assert SCOPES == ("login_identifier", "login_source")
-    assert migration.SCOPES == SCOPES
+    """The table's scopes are closed and match their migration.
+
+    Phase 7G.19 changed the shape of this check, not its point.
+    This table stopped being login-only: it now also holds the
+    hosted checkout's pre-resolution counters, which have no
+    tenant and so cannot live in the tenant-scoped table.
+
+    So the login scopes are a strict SUBSET of what the table
+    admits, and the table's set is pinned against the migration
+    that widened it. The historical migration below still names
+    exactly two and is not rewritten.
+    """
+
+    assert SCOPES == (
+        "checkout_source",
+        "checkout_unresolved",
+        "login_identifier",
+        "login_source",
+    )
+    assert SCOPES == rename_migration.NEW_SCOPES
+
+    # Every login scope is still one the table admits.
+    assert {IDENTIFIER_SCOPE, SOURCE_SCOPE} <= set(SCOPES)
+
+    # And the migration that created the table still names only
+    # the two it knew about.
+    assert migration.SCOPES == ("login_identifier", "login_source")
+    assert migration.SCOPES == rename_migration.OLD_SCOPES
 
 
 def test_model_and_migration_agree_on_the_fingerprint_pattern():
@@ -503,15 +545,30 @@ def test_occurred_at_and_id_have_server_defaults():
 
 
 def test_both_indexes_exist_with_the_reviewed_shape():
+    """Both indexes survive, under the names the rename gave them.
+
+    Checked against the renaming migration rather than the
+    creating one, because `ALTER TABLE ... RENAME TO` renames no
+    index -- which Phase 7G.19 measured before relying on it --
+    so the new names come from migration c9f1d38e7b42's explicit
+    ALTER INDEX statements.
+    """
+
     table = Base.metadata.tables[QUALIFIED]
     names = {index.name for index in table.indexes}
 
-    assert migration.BUCKET_INDEX in names
-    assert migration.RETENTION_INDEX in names
+    renamed = dict(rename_migration.INDEX_RENAMES)
+
+    assert renamed[migration.BUCKET_INDEX] in names
+    assert renamed[migration.RETENTION_INDEX] in names
+
+    # And no index still carries the pre-rename name.
+    assert migration.BUCKET_INDEX not in names
+    assert migration.RETENTION_INDEX not in names
 
 
 def test_model_repr_does_not_render_the_fingerprint():
-    attempt = LoginThrottleAttempt(
+    attempt = SourceThrottleAttempt(
         scope=IDENTIFIER_SCOPE,
         fingerprint="a" * 32,
     )
@@ -540,7 +597,7 @@ def test_count_names_no_column():
     )
 
     assert "count(*)" in sql
-    assert "login_throttle_attempts.id" not in sql
+    assert "source_throttle_attempts.id" not in sql
 
 
 def test_count_references_only_granted_columns():
@@ -553,7 +610,7 @@ def test_count_references_only_granted_columns():
     )
 
     referenced = set(
-        re.findall(r"login_throttle_attempts\.(\w+)", sql)
+        re.findall(r"source_throttle_attempts\.(\w+)", sql)
     )
 
     assert referenced == set(migration.SELECT_COLUMNS)
@@ -602,7 +659,7 @@ def test_store_uses_core_insert_not_orm_add():
 
 
 def test_store_targets_the_core_table_not_the_mapped_class():
-    assert store.TABLE is LoginThrottleAttempt.__table__
+    assert store.TABLE is SourceThrottleAttempt.__table__
 
 
 def test_insert_suppresses_sqlalchemy_implicit_returning():
@@ -613,7 +670,7 @@ def test_insert_suppresses_sqlalchemy_implicit_returning():
     the runtime role cannot read. Only `.inline()` suppresses it.
     """
 
-    table = LoginThrottleAttempt.__table__
+    table = SourceThrottleAttempt.__table__
 
     without = insert(table).values(
         scope=IDENTIFIER_SCOPE,
@@ -855,15 +912,15 @@ def test_counting_over_a_column_would_have_been_caught():
     the shape the privilege design refuses.
     """
 
-    table = LoginThrottleAttempt.__table__
+    table = SourceThrottleAttempt.__table__
 
     bad = select(func.count(table.c.id)).select_from(table)
 
-    assert "login_throttle_attempts.id" in compiled(bad)
+    assert "source_throttle_attempts.id" in compiled(bad)
 
 
 def test_an_orm_style_insert_with_returning_would_be_caught():
-    table = LoginThrottleAttempt.__table__
+    table = SourceThrottleAttempt.__table__
 
     bad = (
         insert(table)

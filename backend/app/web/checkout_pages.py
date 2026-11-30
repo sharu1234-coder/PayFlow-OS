@@ -535,3 +535,41 @@ def unavailable_page() -> Markup:
         title="Payments unavailable",
         body=body,
     )
+
+
+def busy_page() -> Markup:
+    """Too many requests from this caller, or for this session.
+
+    Phase 7G.19. Separate from ``unavailable_page`` because the
+    cause differs and so does the honest wording: nothing is
+    broken, the link is fine, and waiting a moment will work.
+
+    It says nothing about which limit was reached, how large it
+    is, or how much of it is left. Those are the shape of the
+    control, and a payer has no use for them; an automated
+    client reads the interval from the ``Retry-After`` header,
+    which is the place a client should read it from.
+    """
+
+    body = join([
+        sandbox_bar(note=SANDBOX_NOTE),
+        html(
+            '<main class="sheet">'
+            '<div class="stamp stamp--pending" role="status">'
+            '<p class="stamp__headline">'
+            "Just a moment.</p>"
+            '<p class="stamp__detail">This page has been asked '
+            "for several times in quick succession. Nothing has "
+            "been charged and your payment link is still valid. "
+            "Wait a few seconds and reload.</p>"
+            "</div>"
+            "{colophon}"
+            "</main>",
+            colophon=_colophon(),
+        ),
+    ])
+
+    return document(
+        title="Please wait a moment",
+        body=body,
+    )

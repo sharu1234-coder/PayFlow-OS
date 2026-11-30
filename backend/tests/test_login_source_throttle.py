@@ -12,7 +12,7 @@ from app.core.database import engine
 from app.core.security import hash_password
 from app.main import app
 from app.models import User
-from app.models.login_throttle import SOURCE_SCOPE
+from app.models.source_throttle import SOURCE_SCOPE
 from app.services.login_source_throttle import (
     ClientAddressUnavailable,
     LoginSourceRateLimited,
@@ -21,7 +21,7 @@ from app.services.login_source_throttle import (
     normalize_client_address,
     source_fingerprint,
 )
-from app.services.login_throttle_store import TABLE as THROTTLE
+from app.services.source_throttle_store import TABLE as THROTTLE
 
 
 PASSWORD = "PayFlow-Source-Test-Password-2026!"
@@ -94,7 +94,7 @@ def source_attempt_count(
     """Count this source's recorded attempts.
 
     Since Phase 7G.10 the limiter's counter lives in
-    payflow.login_throttle_attempts, not in payflow.audit_events,
+    payflow.source_throttle_attempts, not in payflow.audit_events,
     which payflow_runtime deliberately cannot read. The forensic
     audit event is still written alongside; it is verified with
     the migrator identity in

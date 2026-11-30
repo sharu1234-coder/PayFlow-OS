@@ -36,10 +36,11 @@ from datetime import datetime
 from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
-from app.models.login_throttle import (
+from app.models.source_throttle import (
     IDENTIFIER_SCOPE,
+    SCOPES,
     SOURCE_SCOPE,
-    LoginThrottleAttempt,
+    SourceThrottleAttempt,
 )
 
 
@@ -56,7 +57,7 @@ __all__ = [
 # The Core table, not the mapped class. Using the Table keeps the
 # unit of work out of the picture entirely, so no flush can turn
 # an append into an ORM insert with RETURNING.
-TABLE = LoginThrottleAttempt.__table__
+TABLE = SourceThrottleAttempt.__table__
 
 # Exactly the columns the runtime role may write.
 INSERT_COLUMNS = ("scope", "fingerprint")
@@ -66,6 +67,46 @@ INSERT_COLUMNS = ("scope", "fingerprint")
 # projected, but PostgreSQL requires SELECT on a predicate column
 # just the same.
 SELECT_COLUMNS = ("scope", "fingerprint", "occurred_at")
+
+# The fingerprint CHECK admits exactly 32 lowercase hex
+# characters. Matched here as well as in the database, so a bad
+# subject is a ValueError in the caller's own stack rather than a
+# constraint violation surfacing from inside a limiter on a
+# payment path.
+FINGERPRINT_CHARS = 32
+
+
+def _validate(scope: str, fingerprint: str) -> None:
+    """Refuse a scope or fingerprint this table cannot hold.
+
+    Added in Phase 7G.19, when this table stopped being
+    login-only. Validated against THIS table's tuple, not the
+    union of every scope the system declares: a tenant-scoped
+    scope such as `refund_org` is a legitimate rate-limit scope
+    and an illegitimate row here, because a row in this table
+    names no tenant. The store is where that distinction is
+    enforced, which is what keeps the two tables from blurring
+    into one.
+    """
+
+    if scope not in SCOPES:
+        raise ValueError(
+            f"Scope {scope!r} is not a tenant-less throttle scope"
+        )
+
+    if type(fingerprint) is not str:
+        raise TypeError("fingerprint must be a string")
+
+    if len(fingerprint) != FINGERPRINT_CHARS or any(
+        character not in "0123456789abcdef"
+        for character in fingerprint
+    ):
+        # The VALUE is never included in the message: it is a
+        # keyed digest of a client address, and an exception
+        # string can reach a log.
+        raise ValueError(
+            "fingerprint must be 32 lowercase hex characters"
+        )
 
 
 def count_statement(*, scope: str, fingerprint: str, cutoff: datetime):
@@ -97,7 +138,7 @@ def insert_statement(*, scope: str, fingerprint: str):
 
     ``.inline()`` is load-bearing, not decoration. Without it
     SQLAlchemy appends ``RETURNING payflow.
-    login_throttle_attempts.id`` to fetch the server-generated
+    source_throttle_attempts.id`` to fetch the server-generated
     primary key, which this role has no ``SELECT`` privilege on,
     so every append would be refused with SQLSTATE 42501 — the
     same class of failure this whole phase exists to remove.
@@ -129,6 +170,8 @@ def count_recent_attempts(
     threshold and both append.
     """
 
+    _validate(scope, fingerprint)
+
     return db.scalar(
         count_statement(
             scope=scope,
@@ -145,6 +188,8 @@ def record_attempt(
     fingerprint: str,
 ) -> None:
     """Append one counted attempt to one bucket."""
+
+    _validate(scope, fingerprint)
 
     db.execute(
         insert_statement(scope=scope, fingerprint=fingerprint)

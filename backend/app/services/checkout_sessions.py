@@ -69,6 +69,7 @@ have.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -77,6 +78,7 @@ from sqlalchemy import func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core import metrics
 from app.core.config import get_settings
 from app.core.tenant_context import bind_tenant
 from app.models import payment_audit as audit_vocabulary
@@ -191,6 +193,46 @@ class CheckoutUnavailable(CheckoutServiceError):
     """Hosted checkout is not enabled in this build."""
 
 
+class CheckoutSessionActive(CheckoutServiceError):
+    """An active session exists and no intent to replace it was
+    given.
+
+    Phase 7G.19. Before that phase this condition did not exist:
+    creating a session on an order that already had an open one
+    silently cancelled it, so a second call invalidated the
+    checkout URL a payer might have been looking at. That made
+    link invalidation a one-request operation for anyone holding
+    a leaked API key.
+
+    Replacement is still available and still does exactly what it
+    did; it now has to be asked for.
+
+    Carries ``session_id`` and ``expires_at`` so the caller can
+    tell the merchant WHICH session is in the way and for how
+    long, without re-disclosing its token -- which is not stored
+    and cannot be re-disclosed by anyone.
+    """
+
+    __slots__ = ("session_id", "expires_at")
+
+    def __init__(self, *, session_id, expires_at):
+        super().__init__(
+            "An active checkout session already exists for this "
+            "order"
+        )
+
+        self.session_id = session_id
+        self.expires_at = expires_at
+
+
+class CheckoutIdempotencyConflict(CheckoutServiceError):
+    """The same idempotency key arrived with a different request.
+
+    Phase 7G.19. Refused rather than replayed, because replaying
+    would answer one request with another request's session.
+    """
+
+
 @dataclass(frozen=True, slots=True, repr=False, eq=False)
 class IssuedCheckoutSession:
     """A new session, including its one-time token.
@@ -209,14 +251,31 @@ class IssuedCheckoutSession:
     expires_at: datetime
     created_via: str
     return_url: str | None
-    token: str
+    #: ``None`` on an idempotent replay, and that is not an
+    #: oversight. Only the token's SHA-256 is stored, so the one
+    #: copy of the token that ever existed was returned by the
+    #: request that created the session. A replay can report the
+    #: session's identity, status and expiry; it cannot hand back
+    #: a bearer token nobody kept. See
+    #: ``docs/MERCHANT_API_REFERENCE.md``.
+    token: str | None
     superseded: int
+    #: True when this object describes a session an earlier
+    #: request created, resolved through its idempotency key.
+    #: Nothing was written and no link was invalidated.
+    replayed: bool = False
+    #: True when an ACTIVE session was cancelled to make room for
+    #: this one, which only happens when the caller asked for it
+    #: explicitly. An expired-but-open session being cleared does
+    #: NOT set this: that link had already stopped working.
+    replaced_active: bool = False
 
     def __repr__(self) -> str:
         return (
             "IssuedCheckoutSession("
             f"id={self.id!r}, "
             f"order_id={self.order_id!r}, "
+            f"replayed={self.replayed!r}, "
             "token=<redacted, shown once>"
             ")"
         )
@@ -444,6 +503,43 @@ def _read_payable_order(
     return row
 
 
+def _active_session(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    order_id: uuid.UUID,
+    now: datetime,
+):
+    """The open, unexpired session on this order, if there is one.
+
+    Phase 7G.19. The distinction between "open" and "open and
+    unexpired" is the whole of the intent rule, so it is drawn
+    here once.
+
+    An open row whose ``expires_at`` has passed is a link that
+    already stopped working: resolving it fails, paying through
+    it fails, and the payer has nothing to lose by its being
+    cleared. Clearing one therefore needs no permission.
+
+    An open row that has NOT expired is a working checkout URL
+    that a payer may have in front of them right now. Cancelling
+    it is a destructive act on someone else's in-progress
+    payment, and that is what requires explicit intent.
+    """
+
+    return db.execute(
+        select(
+            CheckoutSession.id,
+            CheckoutSession.expires_at,
+        ).where(
+            CheckoutSession.organization_id == organization_id,
+            CheckoutSession.order_id == order_id,
+            CheckoutSession.status == "open",
+            CheckoutSession.expires_at > now,
+        )
+    ).first()
+
+
 def _supersede_open_sessions(
     db: Session,
     *,
@@ -453,7 +549,15 @@ def _supersede_open_sessions(
     """Cancel any open session on this order. Returns how many.
 
     Runs in the caller's transaction, before the INSERT, so the
-    partial unique index is never asked to hold two open rows.
+    partial unique index `uq_checkout_sessions_one_open_per_order`
+    is never asked to hold two open rows.
+
+    Still unconditional, and it has to be: an expired-but-open
+    row occupies that index just as a live one does, so it must
+    be cleared whatever the caller asked for. What Phase 7G.19
+    changed is that the caller is REFUSED before reaching here
+    when the row being cleared is still live. See
+    :func:`_active_session`.
     """
 
     result = db.execute(
@@ -469,6 +573,81 @@ def _supersede_open_sessions(
     return result.rowcount or 0
 
 
+def request_fingerprint(
+    *,
+    order_id: uuid.UUID,
+    lifetime_minutes: int,
+    return_url: str | None,
+    replace_active_session: bool,
+) -> str:
+    """A stable digest of everything the request asks for.
+
+    Used to refuse the same idempotency key presented with a
+    different payload, rather than answering one request with
+    another's session.
+
+    ``replace_active_session`` is part of the request and so part
+    of the digest. That is deliberate and it is safe: a refused
+    creation stores nothing, so a caller who is told "a session is
+    active" and retries the SAME key WITH intent finds no stored
+    key and proceeds. What it does refuse is reusing a key that
+    already replaced a session to mean "create without
+    replacing", which are genuinely different requests.
+
+    Separators are explicit so no two different requests can
+    render to the same string.
+    """
+
+    # Length-prefixed, so no two different requests can
+    # render to the same string however odd a return URL is.
+    # A plain separator would not do: a URL may contain any
+    # character a separator could be.
+    parts = (
+        "v1",
+        str(order_id).lower(),
+        str(int(lifetime_minutes)),
+        "" if return_url is None else return_url,
+        "none" if return_url is None else "url",
+        "replace" if replace_active_session else "create",
+    )
+
+    rendered = "".join(
+        f"{len(part)}:{part}|" for part in parts
+    )
+
+    return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+
+
+def _replayed_session(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    idempotency_key: str,
+):
+    """The session this key already created, if any.
+
+    Tenant-qualified, matching the partial unique index
+    ``uq_checkout_sessions_tenant_idempotency_key``, so one
+    merchant's key choice can never resolve to another's session.
+    """
+
+    return db.execute(
+        select(
+            CheckoutSession.id,
+            CheckoutSession.order_id,
+            CheckoutSession.status,
+            CheckoutSession.created_at,
+            CheckoutSession.expires_at,
+            CheckoutSession.created_via,
+            CheckoutSession.return_url,
+            CheckoutSession.idempotency_fingerprint,
+        ).where(
+            CheckoutSession.organization_id == organization_id,
+            CheckoutSession.idempotency_key == idempotency_key,
+        )
+    ).first()
+
+
 def create_checkout_session(
     db: Session,
     *,
@@ -477,11 +656,52 @@ def create_checkout_session(
     order_id: uuid.UUID,
     lifetime_minutes: int = DEFAULT_LIFETIME_MINUTES,
     return_url: str | None = None,
+    replace_active_session: bool = False,
+    idempotency_key: str | None = None,
 ) -> IssuedCheckoutSession:
     """Mint one checkout session inside the caller's transaction.
 
     The returned token is the only copy that will ever exist.
+
+    **Phase 7G.19 changed the behaviour of this function on an
+    order that already has a live session.** It used to cancel it
+    silently. It now refuses with
+    :class:`CheckoutSessionActive` unless
+    ``replace_active_session`` is true, because cancelling a live
+    session invalidates a checkout URL a payer may be looking at,
+    and that is not something a caller should be able to do by
+    accident. ``docs/MERCHANT_API_REFERENCE.md`` records the
+    compatibility impact.
+
+    An expired-but-open session is still cleared without
+    permission: that link had already stopped working.
+
+    ``replace_active_session`` defaults to **False**, which is
+    the safe direction: a caller written against the old
+    behaviour now gets a refusal it can see rather than silently
+    destroying a payment link.
+
+    ``idempotency_key``, when given, makes repetition safe. The
+    same key with the same payload resolves the session the first
+    call created -- writing nothing and cancelling nothing -- and
+    returns it with ``replayed=True`` and ``token=None``, because
+    only the token's digest is stored and the one copy was
+    returned to the request that created it. The same key with a
+    different payload raises
+    :class:`CheckoutIdempotencyConflict`.
     """
+
+    if type(replace_active_session) is not bool:
+        raise CheckoutRejected(
+            "replace_active_session must be a boolean"
+        )
+
+    if idempotency_key is not None and (
+        type(idempotency_key) is not str or not idempotency_key
+    ):
+        raise CheckoutRejected(
+            "idempotency_key must be a non-empty string"
+        )
 
     _validate_uuid(organization_id, "organization")
     _validate_uuid(order_id, "order")
@@ -526,6 +746,107 @@ def create_checkout_session(
     except CheckoutPolicyError as error:
         raise CheckoutRejected(str(error)) from None
 
+    fingerprint = (
+        None
+        if idempotency_key is None
+        else request_fingerprint(
+            order_id=order_id,
+            lifetime_minutes=lifetime_minutes,
+            return_url=clean_return_url,
+            replace_active_session=replace_active_session,
+        )
+    )
+
+    # The replay check comes BEFORE the active-session check, so a
+    # caller repeating a request it already made is answered with
+    # its own session rather than with "something is active" --
+    # which would be true, and useless, since the active thing is
+    # what it created a moment ago.
+    if idempotency_key is not None:
+        previous = _replayed_session(
+            db,
+            organization_id=organization_id,
+            idempotency_key=idempotency_key,
+        )
+
+        if previous is not None:
+            if previous.idempotency_fingerprint != fingerprint:
+                raise CheckoutIdempotencyConflict(
+                    "This idempotency key was used for a "
+                    "different checkout request"
+                )
+
+            metrics.CHECKOUT_SESSION_REPLACEMENTS.increment(
+                outcome="replayed"
+            )
+
+            return IssuedCheckoutSession(
+                id=previous.id,
+                organization_id=organization_id,
+                order_id=previous.order_id,
+                status=previous.status,
+                created_at=previous.created_at,
+                expires_at=previous.expires_at,
+                created_via=previous.created_via,
+                return_url=previous.return_url,
+                token=None,
+                superseded=0,
+                replayed=True,
+            )
+
+    active = _active_session(
+        db,
+        organization_id=organization_id,
+        order_id=order_id,
+        now=created_at,
+    )
+
+    if active is not None and not replace_active_session:
+        metrics.CHECKOUT_SESSION_REPLACEMENTS.increment(
+            outcome="refused"
+        )
+
+        # Audited, because a refused attempt to invalidate a
+        # payer's live link is exactly the event an operator
+        # investigating a disputed checkout needs to see. Recorded
+        # on the REFUSAL path and not only on success, so the
+        # absence of a replacement is as legible as a replacement.
+        payment_audit.record_event(
+            db,
+            organization_id=organization_id,
+            event_type=audit_vocabulary.CHECKOUT_SESSION_DENIED,
+            subject_type=audit_vocabulary.SUBJECT_PAYMENT_ORDER,
+            subject_id=order_id,
+            actor_type=actor.actor_type,
+            actor_id=actor.actor_id,
+            outcome=audit_vocabulary.OUTCOME_DENIED,
+            event_metadata={
+                "reason": "checkout_session_active",
+                "active_checkout_session_id": str(active.id),
+                "created_via": creator["created_via"],
+                "replace_active_session": False,
+            },
+        )
+
+        raise CheckoutSessionActive(
+            session_id=active.id,
+            expires_at=active.expires_at,
+        )
+
+    replaced_active = active is not None
+
+    if replace_active_session:
+        metrics.CHECKOUT_SESSION_REPLACEMENTS.increment(
+            outcome=(
+                "replaced" if replaced_active
+                else "nothing_to_replace"
+            )
+        )
+
+    # Unconditional: an expired-but-open row occupies the
+    # one-open-per-order index just as a live one does. The
+    # difference is that reaching here with a LIVE session means
+    # the caller asked for it.
     superseded = _supersede_open_sessions(
         db,
         organization_id=organization_id,
@@ -545,6 +866,8 @@ def create_checkout_session(
         created_at=created_at,
         expires_at=expires_at,
         return_url=clean_return_url,
+        idempotency_key=idempotency_key,
+        idempotency_fingerprint=fingerprint,
         **creator,
     )
 
@@ -552,9 +875,26 @@ def create_checkout_session(
         db.execute(statement)
         db.flush()
     except IntegrityError:
+        # Two cases reach here now.
+        #
+        # The partial unique index on
+        # (organization_id, idempotency_key) is the one that can
+        # be raced: two concurrent requests carrying the same key
+        # both pass the replay lookup, and PostgreSQL refuses the
+        # second. That is the point of enforcing idempotency in
+        # the index rather than in Python -- the loser is told
+        # "conflict" rather than quietly minting a second session
+        # and cancelling the winner's link.
+        #
         # A digest collision is a 2^-128 event; anything else here
         # means a CHECK and this module disagree, which is not a
         # client error worth describing.
+        if idempotency_key is not None:
+            raise CheckoutIdempotencyConflict(
+                "This idempotency key is already in use for "
+                "this account"
+            ) from None
+
         raise CheckoutServiceError(
             "Checkout session could not be created"
         ) from None
@@ -581,6 +921,19 @@ def create_checkout_session(
             "lifetime_minutes": lifetime_minutes,
             "superseded_open_sessions": superseded,
             "has_return_url": clean_return_url is not None,
+            # Phase 7G.19. Whether the caller asked to replace a
+            # live session, and whether one was actually
+            # replaced. Both recorded, because "asked and there
+            # was nothing there" and "asked and cancelled a
+            # payer's link" are different events and an operator
+            # investigating a disputed checkout needs to tell
+            # them apart.
+            "replace_active_session": replace_active_session,
+            "replaced_active_session": replaced_active,
+            # Whether the request carried a key, never the key
+            # itself: it is caller-chosen and may encode the
+            # merchant's own identifiers.
+            "idempotent": idempotency_key is not None,
         },
     )
 
@@ -595,6 +948,8 @@ def create_checkout_session(
         return_url=clean_return_url,
         token=material.token,
         superseded=superseded,
+        replayed=False,
+        replaced_active=replaced_active,
     )
 
 

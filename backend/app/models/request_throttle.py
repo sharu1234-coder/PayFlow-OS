@@ -2,7 +2,7 @@
 
 Phase 7G.18, closing gap G29 for the refund surface.
 
-Deliberately modelled on ``login_throttle_attempts``, which
+Deliberately modelled on ``source_throttle_attempts``, which
 solved the same problem under the same privilege constraints in
 Phase 7G.10: one row per counted attempt, a sliding window over
 them, and a transaction-scoped advisory lock so the count is
@@ -81,16 +81,22 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.model_base import Base
-from app.payments.refund_rate_policy import (
+from app.payments.surface_rate_policy import (
     MAX_SUBJECT_CHARS,
-    SCOPES,
+    TENANT_SCOPES,
 )
 
 
 #: Mirrored from the policy module so the database and the
 #: limiter cannot disagree about which buckets exist. A test
-#: compares the two.
-REFUND_RATE_SCOPES = SCOPES
+#: compares the two, and a third test compares both against the
+#: CHECK in migration ``b7e4c9a21f58``.
+#:
+#: Phase 7G.19 widened this from the four refund scopes to every
+#: scope whose subject has an authorized tenant. The order is the
+#: sorted order, and that is load-bearing: it is the lock order
+#: every enforcement call site uses.
+SCOPES = TENANT_SCOPES
 
 #: An organization id or attempt id rendered as a UUID, or an API
 #: key identifier like ``pf_sk_sbx_<16 hex>``. Both fit a
@@ -101,10 +107,10 @@ REFUND_RATE_SCOPES = SCOPES
 SUBJECT_PATTERN = "^[a-z0-9_-]{1,128}$"
 
 
-class RefundThrottleAttempt(Base):
+class RequestThrottleAttempt(Base):
     """One counted refund request in one rate-limit bucket."""
 
-    __tablename__ = "refund_throttle_attempts"
+    __tablename__ = "request_throttle_attempts"
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -146,7 +152,7 @@ class RefundThrottleAttempt(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "scope IN ('" + "', '".join(REFUND_RATE_SCOPES) + "')",
+            "scope IN ('" + "', '".join(SCOPES) + "')",
             name="scope",
         ),
         CheckConstraint(
@@ -158,7 +164,7 @@ class RefundThrottleAttempt(Base):
         # query is tenant-qualified and the policy adds that
         # predicate whether the caller does or not.
         Index(
-            "ix_refund_throttle_attempts_bucket",
+            "ix_request_throttle_attempts_bucket",
             "organization_id",
             "scope",
             "subject",
@@ -168,7 +174,7 @@ class RefundThrottleAttempt(Base):
         # bucket index cannot serve it, because organization_id
         # leads.
         Index(
-            "ix_refund_throttle_attempts_occurred_at",
+            "ix_request_throttle_attempts_occurred_at",
             "occurred_at",
         ),
     )
@@ -177,7 +183,7 @@ class RefundThrottleAttempt(Base):
         # Never render the subject: it identifies a tenant, a
         # payment or a credential.
         return (
-            "RefundThrottleAttempt("
+            "RequestThrottleAttempt("
             f"scope={self.scope!r}, "
             f"occurred_at={self.occurred_at!r})"
         )

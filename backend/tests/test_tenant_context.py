@@ -134,6 +134,54 @@ def stage_five():
     )
 
 
+def stage_six():
+    """Phase 7G.19's rename of the stage-five table.
+
+    The limiter table was generalised from
+    ``refund_throttle_attempts`` to
+    ``request_throttle_attempts`` so four more surfaces could use
+    it. The policy was not re-created: ``ALTER TABLE RENAME``
+    carries it over, which the phase measured before writing the
+    migration.
+
+    This module is loaded for two lists. ``RLS_TABLES`` is the
+    current name, and ``RENAMED_FROM`` is the old one, which
+    :func:`protected_tables` subtracts. Migration
+    ``f2c9a47e81d3`` still names the old table and is history: it
+    is not rewritten, so the rename is recorded in the migration
+    that performed it.
+    """
+
+    return _load(
+        "tenant_rls_stage_six_under_test",
+        BACKEND
+        / "alembic"
+        / "versions"
+        / "b7e4c9a21f58_rename_request_throttle.py",
+    )
+
+
+def source_rename():
+    """Phase 7G.19's rename of the tenant-LESS throttle table.
+
+    ``login_throttle_attempts`` became
+    ``source_throttle_attempts`` so the hosted checkout's
+    pre-resolution counters could live beside the login
+    counters. It stays excluded from the tenant policy, and the
+    migration declares that exclusion itself: a row there names
+    no tenant, so there is nothing for a predicate to confine it
+    to.
+    """
+
+    return _load(
+        "tenant_rls_source_rename_under_test",
+        BACKEND
+        / "alembic"
+        / "versions"
+        / "c9f1d38e7b42_rename_source_throttle.py",
+    )
+
+
 def stage_three():
     """Phase 7G.15's two tenant-owned tables.
 
@@ -159,15 +207,25 @@ def stage_three():
 
 
 def protected_tables():
-    """The union of all five rollout stages."""
+    """The union of all six rollout stages.
+
+    Stage six renamed stage five's table rather than adding one,
+    so its ``RENAMED_FROM`` is subtracted. Without that this
+    would report a table that no longer exists, and every
+    live-database assertion built on it would look for it.
+    """
 
     return tuple(
         sorted(
-            set(migration().RLS_TABLES)
-            | set(stage_two().RLS_TABLES)
-            | set(stage_three().RLS_TABLES)
-            | set(stage_four().RLS_TABLES)
-            | set(stage_five().RLS_TABLES)
+            (
+                set(migration().RLS_TABLES)
+                | set(stage_two().RLS_TABLES)
+                | set(stage_three().RLS_TABLES)
+                | set(stage_four().RLS_TABLES)
+                | set(stage_five().RLS_TABLES)
+                | set(stage_six().RLS_TABLES)
+            )
+            - set(stage_six().RENAMED_FROM)
         )
     )
 
@@ -555,14 +613,21 @@ def test_the_protected_set_is_the_whole_payment_domain():
         # only after a principal has already proved a tenant.
         "payment_refunds",
         "provider_accounts",
-        # Phase 7G.18, stage five. The refund rate limiter's
-        # counters. NOT payment data -- opaque bucket counts
-        # with no foreign key to anything -- but tenant data,
-        # and therefore covered: a rate-limit decision made from
-        # another tenant's rows would be an isolation hole, and
-        # a tenant able to fill another's bucket could deny them
-        # refunds entirely.
-        "refund_throttle_attempts",
+        # Phase 7G.18, stage five; renamed by Phase 7G.19,
+        # stage six. The rate limiter's counters for every
+        # surface whose subject has an authorized tenant. NOT
+        # payment data -- opaque bucket counts with no foreign
+        # key to anything -- but tenant data, and therefore
+        # covered: a rate-limit decision made from another
+        # tenant's rows would be an isolation hole, and a tenant
+        # able to fill another's bucket could deny them refunds
+        # or checkouts entirely.
+        #
+        # Its tenant-less counterpart, `source_throttle_attempts`,
+        # is deliberately NOT here: its rows name no tenant, so
+        # there is nothing for a tenant predicate to confine them
+        # to. See migration c9f1d38e7b42.
+        "request_throttle_attempts",
     )
 
 
@@ -592,6 +657,16 @@ def test_every_tenant_table_is_classified():
         # migration. See `test_checkout_sessions_is_excluded`
         # below for why that table cannot be under a policy.
         | set(checkout_migration().EXCLUDED_TABLES)
+        # Phase 7G.19 renamed both throttle tables. The new names
+        # are classified by the migrations that performed the
+        # renames -- one covered, one excluded -- and the old
+        # names are subtracted, so this set describes the schema
+        # that exists rather than the one the history describes.
+        | set(stage_six().RLS_TABLES)
+        | set(source_rename().EXCLUDED_TABLES)
+    ) - (
+        set(stage_six().RENAMED_FROM)
+        | set(source_rename().RENAMED_FROM)
     )
 
     actual = {
@@ -758,6 +833,31 @@ def test_only_the_approved_modules_bind_a_tenant_context():
         "app/services/checkout_sessions.py",
         "app/services/merchant_overview.py",
         "app/services/payment_order_idempotency.py",
+        # Phase 7G.19. The rate limiter for order creation,
+        # checkout creation and the hosted checkout.
+        #
+        # It binds from an `organization_id` ARGUMENT, never from
+        # a request field, and every caller passes one that
+        # authorization has already established: the credential's
+        # own organization for the merchant API routes, and -- for
+        # the hosted checkout -- the organization the presented
+        # token selected, which `resolve_checkout_session` read
+        # from the session row rather than from the request.
+        #
+        # It binds TWICE in one call: once before reading its own
+        # counters, which are under the tenant policy, and again
+        # after the commit that makes a throttled request's
+        # counter durable, because that commit ends the
+        # transaction the first bind was scoped to. The second
+        # bind is here rather than in the route handlers for a
+        # reason this very test exists to enforce: no app/api
+        # module binds a tenant, so a request body can never
+        # reach a bind.
+        #
+        # Its tenant-less counterpart does NOT appear here and
+        # must not: `source_throttle_attempts` carries no tenant
+        # column and no policy, so there is nothing to bind.
+        "app/services/surface_throttle.py",
     }
 
     found = set()

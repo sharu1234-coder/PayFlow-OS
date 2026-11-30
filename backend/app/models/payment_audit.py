@@ -129,6 +129,18 @@ CHECKOUT_SESSION_CREATED = "checkout_session.created"
 CHECKOUT_SESSION_COMPLETED = "checkout_session.completed"
 CHECKOUT_SESSION_CANCELLED = "checkout_session.cancelled"
 
+#: Phase 7G.19. Written when a request to create a checkout
+#: session is REFUSED because an active session already exists
+#: and the caller did not ask to replace it.
+#:
+#: A dedicated type rather than `checkout_session.created` with a
+#: denied outcome, following the convention `attempt.denied` and
+#: `refund.denied` already set: a denial is its own event, and an
+#: operator reconstructing a disputed checkout should be able to
+#: find every attempt to invalidate a payer's live link without
+#: filtering a successful event type by its outcome column.
+CHECKOUT_SESSION_DENIED = "checkout_session.denied"
+
 # Merchant API credentials. Phase 7G.16.
 #
 # These three exist because issuing a key delegates a subset of a
@@ -173,6 +185,7 @@ EVENT_TYPES = (
     CHECKOUT_SESSION_CREATED,
     CHECKOUT_SESSION_COMPLETED,
     CHECKOUT_SESSION_CANCELLED,
+    CHECKOUT_SESSION_DENIED,
     CREDENTIAL_ISSUED,
     CREDENTIAL_ROTATED,
     CREDENTIAL_REVOKED,

@@ -32,8 +32,8 @@ import pathlib
 
 import pytest
 
-from app.models.refund_throttle import (
-    REFUND_RATE_SCOPES,
+from app.models.request_throttle import (
+    SCOPES as TABLE_SCOPES,
     SUBJECT_PATTERN,
 )
 from app.payments.refund_rate_policy import (
@@ -57,9 +57,14 @@ from app.payments.refund_rate_policy import (
 
 MIGRATION = "f2c9a47e81d3_refund_throttle_store.py"
 
+# Phase 7G.19 renamed the table and widened its scope CHECK. The
+# historical migration above is unchanged and still names four
+# scopes; this one names every scope the table admits now.
+RENAME_MIGRATION = "b7e4c9a21f58_rename_request_throttle.py"
 
-def load_migration():
-    """Load the migration module without running Alembic.
+
+def load_migration(filename: str = MIGRATION):
+    """Load a migration module without running Alembic.
 
     ``utf-8-sig`` because several files in this repository carry a
     byte-order mark.
@@ -69,11 +74,11 @@ def load_migration():
         pathlib.Path(__file__).resolve().parents[1]
         / "alembic"
         / "versions"
-        / MIGRATION
+        / filename
     )
 
     spec = importlib.util.spec_from_file_location(
-        "refund_throttle_migration", path
+        f"{filename.split('_')[0]}_migration_under_test", path
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -82,6 +87,7 @@ def load_migration():
 
 
 migration = load_migration()
+rename_migration = load_migration(RENAME_MIGRATION)
 
 
 def _observations(**counts):
@@ -372,19 +378,39 @@ def test_a_refusal_carries_a_usable_wait():
 
 
 def test_the_scope_vocabulary_is_identical_everywhere():
-    """Policy, model and migration name the same four buckets.
+    """Policy, model and migration agree about the refund buckets.
 
     A scope the database refuses is a bucket no limiter can
     write. A scope the database admits but no rule covers is a
-    bucket nothing reads. Both are silent failures, so the three
+    bucket nothing reads. Both are silent failures, so the
     declarations are compared rather than trusted.
+
+    Phase 7G.19 changed the shape of this check, not its point.
+    The table now holds counters for five surfaces, so the refund
+    scopes are a strict SUBSET of what it admits rather than the
+    whole of it. Both halves still matter: every refund scope
+    must be writable, and the four must stay exactly four, so a
+    new scope cannot quietly join the refund rule set and acquire
+    a refund default.
     """
 
-    assert SCOPES == REFUND_RATE_SCOPES
-    assert SCOPES == migration.SCOPES
+    # Every refund scope is one the table admits.
+    assert set(SCOPES) <= set(TABLE_SCOPES)
 
-    # Spelled out once, so an edit to all three at the same time
-    # still fails.
+    # And the table admits exactly what its migration does.
+    assert TABLE_SCOPES == rename_migration.NEW_SCOPES
+
+    # The historical migration still names only the four, and is
+    # not rewritten.
+    assert migration.SCOPES == (
+        "refund_actor",
+        "refund_denied",
+        "refund_org",
+        "refund_payment",
+    )
+
+    # Spelled out once, so an edit to all of them at the same
+    # time still fails.
     assert SCOPES == (
         "refund_actor",
         "refund_denied",

@@ -857,6 +857,36 @@ class CheckoutSession(Base):
         nullable=True,
     )
 
+    #: Phase 7G.19. The caller's ``Idempotency-Key``, so a
+    #: repeated creation resolves the first session instead of
+    #: minting a second one and cancelling the payer's link.
+    #:
+    #: Nullable because every session created before Phase 7G.19
+    #: has none and because the dashboard supplies none. The
+    #: uniqueness that makes it an idempotency key is a PARTIAL
+    #: unique index on ``(organization_id, idempotency_key)``,
+    #: declared in migration ``d4a7b19c0e36`` rather than here:
+    #: SQLAlchemy's ``UniqueConstraint`` cannot express the
+    #: ``WHERE ... IS NOT NULL`` clause, and a full unique
+    #: constraint would permit exactly one NULL row per tenant.
+    #:
+    #: The runtime may SELECT and INSERT it and may NOT UPDATE
+    #: it. A key that could be edited afterwards would let a
+    #: caller re-point another request's key at their own
+    #: session.
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+    )
+
+    #: SHA-256 of the normalized creation request, so the same
+    #: key presented with a DIFFERENT payload is refused rather
+    #: than silently replaying the first request's answer.
+    idempotency_fingerprint: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+
     __table_args__ = (
         UniqueConstraint(
             "session_token_sha256",
@@ -937,6 +967,29 @@ class CheckoutSession(Base):
             " OR created_by_key_identifier ~"
             " '^pf_sk_(sbx|live)_[0-9a-f]{16}$'",
             name="key_identifier_format",
+        ),
+        # Phase 7G.19. The same shape the merchant API enforces
+        # on its `Idempotency-Key` header, so a value that could
+        # not have come from a real request cannot be stored.
+        CheckConstraint(
+            "idempotency_key IS NULL"
+            " OR idempotency_key ~ '^[A-Za-z0-9_-]{10,128}$'",
+            name="idempotency_key_format",
+        ),
+        CheckConstraint(
+            "idempotency_fingerprint IS NULL"
+            " OR idempotency_fingerprint ~ '^[0-9a-f]{64}$'",
+            name="idempotency_fingerprint_format",
+        ),
+        # Both or neither. A key with no fingerprint could not
+        # detect a conflicting replay; a fingerprint with no key
+        # could never be found.
+        CheckConstraint(
+            "(idempotency_key IS NULL"
+            " AND idempotency_fingerprint IS NULL)"
+            " OR (idempotency_key IS NOT NULL"
+            " AND idempotency_fingerprint IS NOT NULL)",
+            name="idempotency_pair_complete",
         ),
         CheckConstraint(
             "return_url IS NULL"

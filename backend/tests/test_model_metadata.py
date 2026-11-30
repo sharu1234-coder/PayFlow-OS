@@ -33,7 +33,7 @@ def test_identity_tables_are_registered():
         # in EXPECTED_TABLES because it is not identity data: it
         # holds opaque bucket counters, no tenant or user
         # reference, and no foreign key.
-        "payflow.login_throttle_attempts",
+        "payflow.source_throttle_attempts",
         # The payment-domain audit trail. Not identity data: it
         # records payment and webhook events, and is a separate
         # table from payflow.audit_events for the reasons in
@@ -54,13 +54,13 @@ def test_identity_tables_are_registered():
         "payflow.payment_refunds",
         # Phase 7G.18, gap G29. Refund rate-limiter counters.
         # Not identity data, for the same reason
-        # login_throttle_attempts is not: opaque bucket counters
+        # source_throttle_attempts is not: opaque bucket counters
         # and no foreign key to anything. Unlike the login
         # table it does carry organization_id, because the
         # limiter's state is tenant state and goes under the
         # tenant policy -- but a tenant reference is not
         # identity data either.
-        "payflow.refund_throttle_attempts",
+        "payflow.request_throttle_attempts",
     }
     identity_tables = set(Base.metadata.tables) - non_identity_tables
     assert identity_tables == EXPECTED_TABLES

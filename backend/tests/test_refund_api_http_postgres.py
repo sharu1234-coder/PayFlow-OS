@@ -869,7 +869,7 @@ def clean_refund_state(migrator_engine, tenants):
         # looks like a limiter bug.
         connection.execute(
             text(
-                f"DELETE FROM {SCHEMA}.refund_throttle_attempts "
+                f"DELETE FROM {SCHEMA}.request_throttle_attempts "
                 "WHERE organization_id = ANY(:ids)"
             ),
             {"ids": organizations},
@@ -2605,7 +2605,7 @@ def _fill_bucket(
             connection.execute(
                 text(
                     f"INSERT INTO {SCHEMA}."
-                    "refund_throttle_attempts "
+                    "request_throttle_attempts "
                     "(organization_id, scope, subject) "
                     "VALUES (:org, :scope, :subject)"
                 ),
@@ -2620,7 +2620,7 @@ def _fill_bucket(
 def _throttle_rows(migrator_engine, organization_id, scope=None):
     sql = (
         "SELECT scope, subject FROM "
-        f"{SCHEMA}.refund_throttle_attempts "
+        f"{SCHEMA}.request_throttle_attempts "
         "WHERE organization_id = :org"
     )
 
@@ -3329,7 +3329,7 @@ def test_a_limiter_failure_leaks_no_internal_detail(
         "traceback",
         "sqlalchemy",
         "psycopg",
-        "refund_throttle_attempts",
+        "request_throttle_attempts",
         "127.0.0.1",
         "55434",
         "unreachable",

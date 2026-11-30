@@ -19,7 +19,7 @@ therefore separated rather than the audit boundary widened:
     ``audit_events``          the forensic record. Append-only,
                               unreadable, unchanged.
 
-    ``login_throttle_attempts``  the operational counter the
+    ``source_throttle_attempts``  the operational counter the
                               limiters read. Readable, prunable,
                               immutable to the runtime role.
 
@@ -58,25 +58,36 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.model_base import Base
+from app.payments.surface_rate_policy import SOURCE_SCOPES
 
 
 # The closed set of bucket namespaces. A code change that
-# invented a third scope would write rows no limiter reads, so
-# the database refuses one.
+# invented a new scope would write rows no limiter reads, so the
+# database refuses one.
+#
+# Phase 7G.19 added the two hosted-checkout source scopes. They
+# belong here, and not in `request_throttle_attempts`, because a
+# request carrying an unresolvable checkout token has no tenant:
+# there is no value for a NOT NULL organization column and no
+# tenant to bind for row-level security. The split between the
+# two tables is by tenant boundary, not by surface.
 IDENTIFIER_SCOPE = "login_identifier"
 SOURCE_SCOPE = "login_source"
 
-SCOPES = (IDENTIFIER_SCOPE, SOURCE_SCOPE)
+#: Sorted, and imported rather than restated, so this table's
+#: CHECK and the policy module cannot disagree. A test pins both
+#: against the CHECK in migration ``c9f1d38e7b42``.
+SCOPES = SOURCE_SCOPES
 
 # A truncated keyed digest, 16 bytes rendered as lowercase hex.
 FINGERPRINT_LENGTH = 32
 FINGERPRINT_PATTERN = "^[0-9a-f]{32}$"
 
 
-class LoginThrottleAttempt(Base):
+class SourceThrottleAttempt(Base):
     """One counted login attempt in one rate-limit bucket."""
 
-    __tablename__ = "login_throttle_attempts"
+    __tablename__ = "source_throttle_attempts"
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -122,7 +133,7 @@ class LoginThrottleAttempt(Base):
         # Makes the window count an index-only scan over at most
         # `threshold` rows.
         Index(
-            "ix_login_throttle_attempts_bucket",
+            "ix_source_throttle_attempts_bucket",
             "scope",
             "fingerprint",
             text("occurred_at DESC"),
@@ -130,7 +141,7 @@ class LoginThrottleAttempt(Base):
         # Used only by the operator's retention delete. The
         # bucket index cannot serve it, because `scope` leads.
         Index(
-            "ix_login_throttle_attempts_occurred_at",
+            "ix_source_throttle_attempts_occurred_at",
             "occurred_at",
         ),
     )
@@ -138,7 +149,7 @@ class LoginThrottleAttempt(Base):
     def __repr__(self) -> str:
         # Never render the fingerprint: it is bucket-identifying.
         return (
-            "LoginThrottleAttempt("
+            "SourceThrottleAttempt("
             f"scope={self.scope!r}, "
             f"occurred_at={self.occurred_at!r})"
         )

@@ -470,6 +470,36 @@ def load_refund_migration():
 refund_migration = load_refund_migration()
 
 
+def load_event_type_migration():
+    """The migration that LAST rewrote the event-type CHECK.
+
+    Phase 7G.19's e6b2f04d8a17, which widened it by exactly one
+    value for `checkout_session.denied`. Loaded separately from
+    the refund migration, which owned that CHECK before it, so
+    the delta between the two can be pinned rather than assumed.
+    """
+
+    import importlib.util
+
+    path = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "alembic"
+        / "versions"
+        / "e6b2f04d8a17_checkout_session_denied_audit.py"
+    )
+
+    spec = importlib.util.spec_from_file_location(
+        "event_type_migration_under_test", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    return module
+
+
+event_type_migration = load_event_type_migration()
+
+
 def test_every_vocabulary_is_closed_and_matches_the_migration():
     """The model agrees with the migration that owns each list.
 
@@ -480,8 +510,23 @@ def test_every_vocabulary_is_closed_and_matches_the_migration():
     would fail here.
     """
 
+    # Phase 7G.19 moved the authorship of this one CHECK again.
     assert (
-        vocabulary.EVENT_TYPES == refund_migration.EVENT_TYPES
+        vocabulary.EVENT_TYPES
+        == event_type_migration.EVENT_TYPES
+    )
+
+    # And the delta against the previous author is pinned to
+    # exactly one value, so a future widening cannot slip a
+    # second event type in beside it unnoticed.
+    assert (
+        event_type_migration.PREVIOUS_EVENT_TYPES
+        == refund_migration.EVENT_TYPES
+    )
+    assert (
+        set(event_type_migration.EVENT_TYPES)
+        - set(refund_migration.EVENT_TYPES)
+        == {"checkout_session.denied"}
     )
 
     # Subject types acquired a second author in Phase 7G.17.

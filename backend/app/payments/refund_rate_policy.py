@@ -66,6 +66,8 @@ from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 
+from app.payments import rate_scopes
+
 
 __all__ = [
     "SCOPES",
@@ -90,34 +92,38 @@ __all__ = [
 
 #: A whole tenant. Bounds a tenant's total burst, including the
 #: burst a leaked credential can produce.
-SCOPE_ORG = "refund_org"
+SCOPE_ORG = rate_scopes.SCOPE_REFUND_ORG
 
 #: One credential: an API key identifier, or a dashboard user.
 #: Deliberately TIGHTER than the organization, because the unit of
 #: compromise is a credential and a tenant with several keys
 #: should not have its whole quota drained by one of them.
-SCOPE_ACTOR = "refund_actor"
+SCOPE_ACTOR = rate_scopes.SCOPE_REFUND_ACTOR
 
 #: One payment. Bounds repeated attempts against the same
 #: attempt, which is the amplification Phase 7G.17A measured: when
 #: the provider is unreachable, each request with a NEW
 #: idempotency key reserves more balance and flags another
 #: reservation.
-SCOPE_PAYMENT = "refund_payment"
+SCOPE_PAYMENT = rate_scopes.SCOPE_REFUND_PAYMENT
 
 #: Refused requests only. Catches probing and enumeration, which
 #: look nothing like legitimate use: a merchant's integration does
 #: not discover its own payments by guessing.
-SCOPE_DENIED = "refund_denied"
+SCOPE_DENIED = rate_scopes.SCOPE_REFUND_DENIED
 
-#: The closed set. A code change that invented a fifth scope would
-#: write rows no limiter reads, so the database refuses one.
-SCOPES = (
-    SCOPE_ACTOR,
-    SCOPE_DENIED,
-    SCOPE_ORG,
-    SCOPE_PAYMENT,
-)
+#: The refund buckets, and only those. Unchanged by Phase 7G.19:
+#: ``DEFAULT_RULES`` and :func:`rules_from_settings` are derived
+#: from it, so widening it in place would have given every new
+#: scope a refund default by accident.
+#:
+#: What Phase 7G.19 did change is where the *vocabulary* lives
+#: and what :class:`RateLimitRule` validates against. The names
+#: now come from ``app/payments/rate_scopes.py`` so that one
+#: module knows every bucket the system has, and a rule may name
+#: any of them -- see :data:`rate_scopes.ALL_SCOPES` and the
+#: comment in ``__post_init__``.
+SCOPES = rate_scopes.REFUND_SCOPES
 
 
 class RefundRateScope(str, Enum):
@@ -161,8 +167,15 @@ class RateLimitRule:
     ceiling: int
 
     def __post_init__(self) -> None:
-        if self.scope not in SCOPES:
-            raise ValueError(f"Unknown refund rate scope: {self.scope!r}")
+        # Validated against every scope the system declares, not
+        # only the refund ones, because this is the shared
+        # arithmetic for all of them since Phase 7G.19. The
+        # narrower check lives where it can still do work: each
+        # store validates the scope against its OWN table's
+        # tuple, so a tenant-less scope cannot be written into
+        # the tenant-scoped table or the other way round.
+        if self.scope not in rate_scopes.ALL_SCOPES:
+            raise ValueError(f"Unknown rate limit scope: {self.scope!r}")
 
         for label, value in (
             ("window_seconds", self.window_seconds),
@@ -281,8 +294,15 @@ class ScopeObservation:
     oldest_age_seconds: float | None = None
 
     def __post_init__(self) -> None:
-        if self.scope not in SCOPES:
-            raise ValueError(f"Unknown refund rate scope: {self.scope!r}")
+        # Validated against every scope the system declares, not
+        # only the refund ones, because this is the shared
+        # arithmetic for all of them since Phase 7G.19. The
+        # narrower check lives where it can still do work: each
+        # store validates the scope against its OWN table's
+        # tuple, so a tenant-less scope cannot be written into
+        # the tenant-scoped table or the other way round.
+        if self.scope not in rate_scopes.ALL_SCOPES:
+            raise ValueError(f"Unknown rate limit scope: {self.scope!r}")
 
         if isinstance(self.count, bool) or not isinstance(self.count, int):
             raise TypeError("count must be an int")

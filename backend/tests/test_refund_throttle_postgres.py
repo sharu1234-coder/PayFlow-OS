@@ -44,7 +44,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 from app.core.tenant_context import bind_tenant
-from app.models.refund_throttle import RefundThrottleAttempt
+from app.models.request_throttle import RequestThrottleAttempt
 from app.payments.refund_rate_policy import (
     SCOPE_ACTOR,
     SCOPE_DENIED,
@@ -57,7 +57,7 @@ from app.services.refund_throttle import (
     enforce_refund_rate_limits,
     lock_key,
 )
-from app.services.refund_throttle_store import (
+from app.services.request_throttle_store import (
     insert_statement,
     observe_bucket,
     record_attempt,
@@ -68,7 +68,7 @@ from tests import _lab_target as lab
 SELECTOR_VAR = "PAYFLOW_REFUND_THROTTLE_TEST_DB"
 
 SCHEMA = "payflow"
-TABLE = f"{SCHEMA}.refund_throttle_attempts"
+TABLE = f"{SCHEMA}.request_throttle_attempts"
 
 
 def _declared_database():
@@ -405,7 +405,7 @@ def test_an_orm_insert_is_refused(runtime_engine, tenants):
         bind_tenant(db, organization_id)
 
         db.add(
-            RefundThrottleAttempt(
+            RequestThrottleAttempt(
                 organization_id=organization_id,
                 scope=SCOPE_ORG,
                 subject=str(organization_id),

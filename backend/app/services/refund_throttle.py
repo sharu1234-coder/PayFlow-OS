@@ -86,7 +86,7 @@ from app.payments.refund_rate_policy import (
     plan_refund_rate_limit,
     rules_from_settings,
 )
-from app.services.refund_throttle_store import (
+from app.services.request_throttle_store import (
     observe_bucket,
     record_attempt,
 )

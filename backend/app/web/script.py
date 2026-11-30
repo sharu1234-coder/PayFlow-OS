@@ -74,6 +74,15 @@ SCRIPT = """\
         cache: "no-store"
       })
       .then(function (response) {
+        if (response.status === 429) {
+          /* Throttled. Stop, rather than keep asking at the
+             same rate: continuing would hold the bucket full
+             and the page would never recover on its own. The
+             payer still has the "Check again" action, and the
+             page itself is unaffected. */
+          return null;
+        }
+
         if (!response.ok) {
           again();
           return null;

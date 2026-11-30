@@ -12,9 +12,9 @@ from app.core.database import engine
 from app.core.security import hash_password
 from app.main import app
 from app.models import User
-from app.models.login_throttle import IDENTIFIER_SCOPE
+from app.models.source_throttle import IDENTIFIER_SCOPE
 from app.services.login_throttle import login_fingerprint
-from app.services.login_throttle_store import TABLE as THROTTLE
+from app.services.source_throttle_store import TABLE as THROTTLE
 
 
 PASSWORD = "PayFlow-Throttle-Test-2026!"
@@ -84,7 +84,7 @@ def failure_count(connection, email):
     """Count this identifier's recorded failures.
 
     Since Phase 7G.10 the limiter's counter lives in
-    payflow.login_throttle_attempts, not in payflow.audit_events,
+    payflow.source_throttle_attempts, not in payflow.audit_events,
     which payflow_runtime deliberately cannot read. The forensic
     audit event is still written alongside; it is verified with
     the migrator identity in

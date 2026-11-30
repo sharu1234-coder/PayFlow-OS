@@ -797,13 +797,29 @@ def _create_order(client, tenant, *, reference=None, amount=AMOUNT):
     return uuid.UUID(order_id), reference
 
 
-def _create_checkout(client, tenant, order_id, *, return_url=""):
-    """Create a checkout link through the dashboard's form."""
+def _create_checkout(
+    client,
+    tenant,
+    order_id,
+    *,
+    return_url="",
+    replace=False,
+):
+    """Create a checkout link through the dashboard's form.
+
+    ``replace`` ticks the Phase 7G.19 control. An unchecked HTML
+    checkbox submits nothing, so the default sends no field at
+    all -- which is exactly what a browser does and what the
+    handler must read as "no intent given".
+    """
 
     body = (
         f"csrf_token={_form_csrf(tenant)}"
         "&lifetime_minutes=30"
     )
+
+    if replace:
+        body += "&replace_active_session=on"
 
     if return_url:
         from urllib.parse import quote
@@ -1619,7 +1635,53 @@ def test_the_derived_key_is_stable_for_a_session(tenants):
     ) != checkout_sessions.attempt_idempotency_key(second)
 
 
-def test_a_second_link_cancels_the_first(
+def test_a_second_link_is_refused_while_the_first_still_works(
+    merchant_client,
+    tenants,
+):
+    """Phase 7G.19. The behaviour this phase changed.
+
+    Until 7G.19 a second request silently cancelled the first
+    link, which meant one request could invalidate a checkout URL
+    a payer had open -- and a leaked API key could do it over and
+    over. It is now refused, and the payer's link keeps working.
+
+    This test replaces `test_a_second_link_cancels_the_first`,
+    which asserted the old behaviour. The capability it asserted
+    is not gone and is still tested, immediately below: it now
+    requires explicit intent.
+    """
+
+    tenant = tenants["shop"]
+
+    order_id, _ = _create_order(merchant_client, tenant)
+
+    first_token, _, _ = _create_checkout(
+        merchant_client,
+        tenant,
+        order_id,
+    )
+
+    refused = merchant_client.post(
+        f"{_base(tenant)}/payments/{order_id}/checkouts",
+        headers=_form_headers(tenant),
+        content=(
+            f"csrf_token={_form_csrf(tenant)}"
+            "&lifetime_minutes=30"
+        ),
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert "still works" in refused.text
+    assert "Replace the existing link" in refused.text
+
+    # The payer's link is untouched. This is the whole point.
+    alive = merchant_client.get(f"/checkout/{first_token}")
+
+    assert alive.status_code == 200
+
+
+def test_a_second_link_with_explicit_intent_cancels_the_first(
     merchant_client,
     tenants,
     migrator_engine,
@@ -1630,6 +1692,9 @@ def test_a_second_link_cancels_the_first(
     people are given a link, one pays, the other is told the
     payment failed. Superseding makes it unrepresentable, and the
     partial unique index means the database agrees.
+
+    Phase 7G.19 did not change any of that. It changed only
+    whether a caller can cause it without saying so.
     """
 
     tenant = tenants["shop"]
@@ -1646,6 +1711,7 @@ def test_a_second_link_cancels_the_first(
         merchant_client,
         tenant,
         order_id,
+        replace=True,
     )
 
     assert first_token != second_token
@@ -2740,3 +2806,846 @@ def test_a_dangerous_return_url_is_refused(
     )
 
     assert response.status_code == 422, candidate
+
+
+# ---------------------------------------------------------------
+# Phase 7G.19. The merchant API's checkout contract, over HTTP.
+#
+# These exercise the real ASGI application through the real
+# dependency graph, with keys issued through the real dashboard
+# form, which is the 7G.17A pattern. What is asserted here cannot
+# be asserted against the service directly: the status code, the
+# published code, the headers, and what the response does NOT
+# contain.
+# ---------------------------------------------------------------
+
+
+def test_the_api_refuses_a_second_session_without_intent(
+    merchant_client,
+    tenants,
+):
+    """409 with a published code, and the payer's link survives."""
+
+    tenant = tenants["shop"]
+
+    order_id, _ = _create_order(merchant_client, tenant)
+    secret, _ = _issue_key(merchant_client, tenant)
+
+    first = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={"order_id": str(order_id)},
+    )
+
+    assert first.status_code == 201, first.text
+
+    token = first.json()["checkout_url"].rsplit("/", 1)[-1]
+
+    second = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={"order_id": str(order_id)},
+    )
+
+    assert second.status_code == 409, second.text
+    assert second.json()["detail"]["code"] == (
+        "checkout_session_active"
+    )
+
+    # The link a payer may be holding still works.
+    alive = merchant_client.get(f"/checkout/{token}")
+
+    assert alive.status_code == 200
+
+
+def test_the_api_replaces_a_session_when_asked(
+    merchant_client,
+    tenants,
+):
+    tenant = tenants["shop"]
+
+    order_id, _ = _create_order(merchant_client, tenant)
+    secret, _ = _issue_key(merchant_client, tenant)
+
+    first = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={"order_id": str(order_id)},
+    )
+
+    first_token = first.json()["checkout_url"].rsplit("/", 1)[-1]
+
+    second = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={
+            "order_id": str(order_id),
+            "replace_active_session": True,
+        },
+    )
+
+    assert second.status_code == 201, second.text
+
+    body = second.json()
+
+    assert body["replaced_active_session"] is True
+    assert body["replayed"] is False
+
+    second_token = body["checkout_url"].rsplit("/", 1)[-1]
+
+    assert first_token != second_token
+
+    dead = merchant_client.get(f"/checkout/{first_token}")
+    alive = merchant_client.get(f"/checkout/{second_token}")
+
+    assert dead.status_code == 404
+    assert alive.status_code == 200
+
+
+def test_replacing_nothing_is_honoured_as_a_plain_creation(
+    merchant_client,
+    tenants,
+):
+    """Asking to replace when there is nothing to replace is not
+    an error: the caller's intent is satisfiable."""
+
+    tenant = tenants["shop"]
+
+    order_id, _ = _create_order(merchant_client, tenant)
+    secret, _ = _issue_key(merchant_client, tenant)
+
+    response = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={
+            "order_id": str(order_id),
+            "replace_active_session": True,
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["replaced_active_session"] is False
+
+
+def test_the_same_key_and_body_replays_without_a_second_session(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    """The product owner's requirement, asserted end to end.
+
+    Same key, same payload: no second session, no cancelled
+    link, and 200 rather than 201 because nothing was created.
+    """
+
+    tenant = tenants["shop"]
+
+    order_id, _ = _create_order(merchant_client, tenant)
+    secret, _ = _issue_key(merchant_client, tenant)
+    key = f"idem-{uuid.uuid4().hex}"
+
+    first = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={
+            "Authorization": f"Bearer {secret}",
+            "Idempotency-Key": key,
+        },
+        json={"order_id": str(order_id)},
+    )
+
+    assert first.status_code == 201, first.text
+
+    token = first.json()["checkout_url"].rsplit("/", 1)[-1]
+
+    second = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={
+            "Authorization": f"Bearer {secret}",
+            "Idempotency-Key": key,
+        },
+        json={"order_id": str(order_id)},
+    )
+
+    assert second.status_code == 200, second.text
+
+    body = second.json()
+
+    assert body["replayed"] is True
+    assert body["id"] == first.json()["id"]
+
+    # The token is NOT returned again. Only its digest is stored,
+    # so there is no copy to hand back, and the alternative --
+    # keeping a working bearer token at rest -- is what this
+    # schema refuses to do.
+    assert body["checkout_url"] is None
+
+    # Exactly one session exists, and the first link still works.
+    with migrator_engine.begin() as connection:
+        sessions = connection.execute(
+            text(
+                "SELECT count(*) FROM payflow.checkout_sessions "
+                "WHERE order_id = :order_id"
+            ),
+            {"order_id": order_id},
+        ).scalar_one()
+
+    assert sessions == 1
+
+    alive = merchant_client.get(f"/checkout/{token}")
+
+    assert alive.status_code == 200
+
+
+def test_the_same_key_with_a_different_body_is_refused(
+    merchant_client,
+    tenants,
+):
+    """Replaying would answer one request with another's session."""
+
+    tenant = tenants["shop"]
+
+    first_order, _ = _create_order(merchant_client, tenant)
+    second_order, _ = _create_order(merchant_client, tenant)
+    secret, _ = _issue_key(merchant_client, tenant)
+    key = f"idem-{uuid.uuid4().hex}"
+
+    created = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={
+            "Authorization": f"Bearer {secret}",
+            "Idempotency-Key": key,
+        },
+        json={"order_id": str(first_order)},
+    )
+
+    assert created.status_code == 201, created.text
+
+    conflict = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={
+            "Authorization": f"Bearer {secret}",
+            "Idempotency-Key": key,
+        },
+        json={"order_id": str(second_order)},
+    )
+
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["detail"]["code"] == (
+        "idempotency_key_reused"
+    )
+
+
+def test_one_tenants_idempotency_key_cannot_resolve_anothers(
+    merchant_client,
+    tenants,
+):
+    """The index is tenant-qualified, so key choice cannot
+    collide across merchants."""
+
+    shop = tenants["shop"]
+    other = tenants["other"]
+
+    shop_order, _ = _create_order(merchant_client, shop)
+    other_order, _ = _create_order(merchant_client, other)
+
+    shop_secret, _ = _issue_key(merchant_client, shop)
+    other_secret, _ = _issue_key(merchant_client, other)
+
+    key = "shared-key-value-aaaa"
+
+    first = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={
+            "Authorization": f"Bearer {shop_secret}",
+            "Idempotency-Key": key,
+        },
+        json={"order_id": str(shop_order)},
+    )
+
+    second = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={
+            "Authorization": f"Bearer {other_secret}",
+            "Idempotency-Key": key,
+        },
+        json={"order_id": str(other_order)},
+    )
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+    assert first.json()["id"] != second.json()["id"]
+
+
+def test_a_refused_replacement_is_audited(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    """Auditable intent means the refusal is in the trail too.
+
+    An operator investigating a disputed checkout needs to find
+    attempts to invalidate a payer's live link, not only the ones
+    that succeeded.
+    """
+
+    tenant = tenants["shop"]
+
+    order_id, _ = _create_order(merchant_client, tenant)
+    secret, _ = _issue_key(merchant_client, tenant)
+
+    merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={"order_id": str(order_id)},
+    )
+
+    refused = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={"order_id": str(order_id)},
+    )
+
+    assert refused.status_code == 409
+
+    with migrator_engine.begin() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT outcome, event_metadata "
+                "FROM payflow.payment_audit_events "
+                "WHERE subject_id = :order_id "
+                "AND event_type = 'checkout_session.denied'"
+            ),
+            {"order_id": order_id},
+        ).fetchall()
+
+    assert len(rows) == 1
+
+    outcome, metadata = rows[0]
+
+    assert outcome == "denied"
+    assert metadata["reason"] == "checkout_session_active"
+    assert metadata["replace_active_session"] is False
+    # The active session is named, so the operator can find it.
+    assert "active_checkout_session_id" in metadata
+
+
+def test_a_successful_replacement_records_the_intent(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    tenant = tenants["shop"]
+
+    order_id, _ = _create_order(merchant_client, tenant)
+    secret, _ = _issue_key(merchant_client, tenant)
+
+    merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={"order_id": str(order_id)},
+    )
+
+    merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={
+            "order_id": str(order_id),
+            "replace_active_session": True,
+        },
+    )
+
+    with migrator_engine.begin() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT event_metadata "
+                "FROM payflow.payment_audit_events "
+                "WHERE subject_id = :order_id "
+                "AND event_type = 'checkout_session.created' "
+                "ORDER BY occurred_at"
+            ),
+            {"order_id": order_id},
+        ).fetchall()
+
+    assert len(rows) == 2
+
+    first, second = (row[0] for row in rows)
+
+    assert first["replace_active_session"] is False
+    assert first["replaced_active_session"] is False
+    assert second["replace_active_session"] is True
+    assert second["replaced_active_session"] is True
+
+
+def test_no_audit_row_carries_an_idempotency_key(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    """The key is caller-chosen and may encode the merchant's own
+    identifiers, so only its presence is recorded."""
+
+    tenant = tenants["shop"]
+
+    order_id, _ = _create_order(merchant_client, tenant)
+    secret, _ = _issue_key(merchant_client, tenant)
+    key = f"idem-{uuid.uuid4().hex}"
+
+    merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={
+            "Authorization": f"Bearer {secret}",
+            "Idempotency-Key": key,
+        },
+        json={"order_id": str(order_id)},
+    )
+
+    with migrator_engine.begin() as connection:
+        rows = connection.execute(
+            text(
+                "SELECT event_metadata::text "
+                "FROM payflow.payment_audit_events "
+                "WHERE subject_id = :order_id"
+            ),
+            {"order_id": order_id},
+        ).fetchall()
+
+    assert rows
+
+    for (rendered,) in rows:
+        assert key not in rendered
+
+    assert any("idempotent" in row[0] for row in rows)
+
+
+# ---------------------------------------------------------------
+# Phase 7G.19. The rate limits, over HTTP.
+# ---------------------------------------------------------------
+
+
+def _fill_order_bucket(engine, organization_id, scope, count):
+    """Put `count` rows in one bucket directly.
+
+    Deterministic by construction: the ceiling is reached by
+    writing rows, not by issuing requests at a rate and hoping.
+    Nothing here sleeps.
+    """
+
+    with engine.begin() as connection:
+        for _ in range(count):
+            connection.execute(
+                text(
+                    "INSERT INTO "
+                    "payflow.request_throttle_attempts "
+                    "(organization_id, scope, subject) "
+                    "VALUES (:org, :scope, :subject)"
+                ),
+                {
+                    "org": organization_id,
+                    "scope": scope,
+                    "subject": str(organization_id).lower(),
+                },
+            )
+
+
+def test_order_creation_answers_429_with_retry_after(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    """The published contract on a throttled order creation."""
+
+    tenant = tenants["shop"]
+    organization_id = tenant.organization_id
+
+    secret, _ = _issue_key(merchant_client, tenant)
+
+    _fill_order_bucket(
+        migrator_engine, organization_id, "order_org", 200
+    )
+
+    response = merchant_client.post(
+        "/api/v1/merchant/payment-orders",
+        headers={
+            "Authorization": f"Bearer {secret}",
+            "Idempotency-Key": f"idem-{uuid.uuid4().hex}",
+        },
+        json={
+            "merchant_order_reference": f"RL-{uuid.uuid4().hex[:8]}",
+            "amount_minor_units": AMOUNT,
+            "currency": CURRENCY,
+        },
+    )
+
+    assert response.status_code == 429, response.text
+    assert response.json()["detail"]["code"] == "rate_limited"
+
+    retry_after = response.headers.get("Retry-After")
+
+    assert retry_after is not None
+    assert int(retry_after) >= 1
+
+
+def test_a_throttled_order_creation_creates_no_order(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    """Structural, not careful: the limiter runs before the
+    service, so a throttled request never reaches the code that
+    could write anything."""
+
+    tenant = tenants["shop"]
+    organization_id = tenant.organization_id
+
+    secret, _ = _issue_key(merchant_client, tenant)
+
+    reference = f"RL-{uuid.uuid4().hex[:8]}"
+
+    _fill_order_bucket(
+        migrator_engine, organization_id, "order_org", 200
+    )
+
+    response = merchant_client.post(
+        "/api/v1/merchant/payment-orders",
+        headers={
+            "Authorization": f"Bearer {secret}",
+            "Idempotency-Key": f"idem-{uuid.uuid4().hex}",
+        },
+        json={
+            "merchant_order_reference": reference,
+            "amount_minor_units": AMOUNT,
+            "currency": CURRENCY,
+        },
+    )
+
+    assert response.status_code == 429
+
+    with migrator_engine.begin() as connection:
+        orders = connection.execute(
+            text(
+                "SELECT count(*) FROM payflow.payment_orders "
+                "WHERE merchant_order_reference = :reference"
+            ),
+            {"reference": reference},
+        ).scalar_one()
+
+    assert orders == 0
+
+
+def test_the_429_body_names_no_ceiling_or_bucket(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    """The limits are the shape of the control.
+
+    A caller learns the wait from Retry-After and nothing else:
+    not which bucket, not how large it is, not how much is left.
+    """
+
+    tenant = tenants["shop"]
+    organization_id = tenant.organization_id
+
+    secret, _ = _issue_key(merchant_client, tenant)
+
+    _fill_order_bucket(
+        migrator_engine, organization_id, "order_org", 200
+    )
+
+    response = merchant_client.post(
+        "/api/v1/merchant/payment-orders",
+        headers={
+            "Authorization": f"Bearer {secret}",
+            "Idempotency-Key": f"idem-{uuid.uuid4().hex}",
+        },
+        json={
+            "merchant_order_reference": f"RL-{uuid.uuid4().hex[:8]}",
+            "amount_minor_units": AMOUNT,
+            "currency": CURRENCY,
+        },
+    )
+
+    assert response.status_code == 429
+
+    body = response.text
+
+    for forbidden in (
+        "order_org",
+        "order_actor",
+        "order_denied",
+        "120",
+        "ceiling",
+        "bucket",
+        "window",
+    ):
+        assert forbidden not in body, forbidden
+
+
+def test_a_throttled_checkout_creation_invalidates_no_link(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    """The C1 threat, asserted on the live link rather than
+    inferred from the ordering.
+
+    A throttled request must not supersede the open session: the
+    limiter runs before the service, so it cannot, and this
+    asserts the consequence directly.
+    """
+
+    tenant = tenants["shop"]
+    organization_id = tenant.organization_id
+
+    order_id, _ = _create_order(merchant_client, tenant)
+    secret, _ = _issue_key(merchant_client, tenant)
+
+    created = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={"order_id": str(order_id)},
+    )
+
+    assert created.status_code == 201, created.text
+
+    token = created.json()["checkout_url"].rsplit("/", 1)[-1]
+
+    _fill_order_bucket(
+        migrator_engine,
+        organization_id,
+        "checkout_create_org",
+        200,
+    )
+
+    throttled = merchant_client.post(
+        "/api/v1/merchant/checkout-sessions",
+        headers={"Authorization": f"Bearer {secret}"},
+        json={
+            "order_id": str(order_id),
+            "replace_active_session": True,
+        },
+    )
+
+    assert throttled.status_code == 429, throttled.text
+
+    # The payer's link survived a request that asked to replace
+    # it, because the request never reached the service.
+    alive = merchant_client.get(f"/checkout/{token}")
+
+    assert alive.status_code == 200
+
+
+def test_the_checkout_poll_survives_its_own_designed_rate(
+    merchant_client,
+    tenants,
+):
+    """The test that stops a future tightening breaking checkout.
+
+    The client polls 24 times a minute. If a later edit lowered
+    the per-session ceiling under that, the product would throttle
+    itself and this fails rather than a payer discovering it.
+    """
+
+    tenant = tenants["shop"]
+
+    order_id, _ = _create_order(merchant_client, tenant)
+
+    token, _, _ = _create_checkout(merchant_client, tenant, order_id)
+
+    for index in range(24):
+        response = merchant_client.get(f"/checkout/{token}/status")
+
+        assert response.status_code == 200, (
+            f"poll {index + 1} of 24 was refused: {response.text}"
+        )
+
+
+def test_the_hosted_checkout_answers_html_when_throttled(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    """A payer is a person, so the refusal is a page.
+
+    Not JSON and not a bare 429: the reader has done nothing
+    wrong and the page says so.
+    """
+
+    tenant = tenants["shop"]
+    organization_id = tenant.organization_id
+
+    order_id, _ = _create_order(merchant_client, tenant)
+    token, _, _ = _create_checkout(merchant_client, tenant, order_id)
+
+    # Resolve the session id so its bucket can be filled.
+    with migrator_engine.begin() as connection:
+        session_id = connection.execute(
+            text(
+                "SELECT id FROM payflow.checkout_sessions "
+                "WHERE order_id = :order_id "
+                "AND status = 'open'"
+            ),
+            {"order_id": order_id},
+        ).scalar_one()
+
+        for _ in range(200):
+            connection.execute(
+                text(
+                    "INSERT INTO "
+                    "payflow.request_throttle_attempts "
+                    "(organization_id, scope, subject) "
+                    "VALUES (:org, :scope, :subject)"
+                ),
+                {
+                    "org": organization_id,
+                    "scope": "checkout_request_session",
+                    "subject": str(session_id).lower(),
+                },
+            )
+
+    response = merchant_client.get(f"/checkout/{token}")
+
+    assert response.status_code == 429, response.text
+    assert "text/html" in response.headers["content-type"]
+    assert int(response.headers["Retry-After"]) >= 1
+
+    # Reassuring, and revealing nothing.
+    assert "Nothing has been charged" in response.text
+
+    for forbidden in (
+        "checkout_request_session",
+        "ceiling",
+        "bucket",
+    ):
+        assert forbidden not in response.text
+
+
+def test_the_status_poll_answers_json_when_throttled(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    """And it reports NOT settled.
+
+    Being throttled says nothing about the payment. A client that
+    treated 429 as a settled outcome would stop polling a payment
+    still in flight.
+    """
+
+    tenant = tenants["shop"]
+    organization_id = tenant.organization_id
+
+    order_id, _ = _create_order(merchant_client, tenant)
+    token, _, _ = _create_checkout(merchant_client, tenant, order_id)
+
+    with migrator_engine.begin() as connection:
+        session_id = connection.execute(
+            text(
+                "SELECT id FROM payflow.checkout_sessions "
+                "WHERE order_id = :order_id "
+                "AND status = 'open'"
+            ),
+            {"order_id": order_id},
+        ).scalar_one()
+
+        for _ in range(200):
+            connection.execute(
+                text(
+                    "INSERT INTO "
+                    "payflow.request_throttle_attempts "
+                    "(organization_id, scope, subject) "
+                    "VALUES (:org, :scope, :subject)"
+                ),
+                {
+                    "org": organization_id,
+                    "scope": "checkout_request_session",
+                    "subject": str(session_id).lower(),
+                },
+            )
+
+    response = merchant_client.get(f"/checkout/{token}/status")
+
+    assert response.status_code == 429, response.text
+    assert response.json()["settled"] is False
+    assert int(response.headers["Retry-After"]) >= 1
+
+
+def test_a_valid_checkout_token_writes_no_tenant_less_row(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    """The asymmetry that bounds the tenant-less table.
+
+    A real payer holding a valid link is counted against their
+    session. They contribute nothing to the table an
+    unauthenticated caller can grow.
+    """
+
+    tenant = tenants["shop"]
+
+    order_id, _ = _create_order(merchant_client, tenant)
+    token, _, _ = _create_checkout(merchant_client, tenant, order_id)
+
+    with migrator_engine.begin() as connection:
+        before = connection.execute(
+            text(
+                "SELECT count(*) FROM "
+                "payflow.source_throttle_attempts "
+                "WHERE scope = 'checkout_unresolved'"
+            )
+        ).scalar_one()
+
+    response = merchant_client.get(f"/checkout/{token}")
+
+    assert response.status_code == 200
+
+    with migrator_engine.begin() as connection:
+        after = connection.execute(
+            text(
+                "SELECT count(*) FROM "
+                "payflow.source_throttle_attempts "
+                "WHERE scope = 'checkout_unresolved'"
+            )
+        ).scalar_one()
+
+    assert after == before
+
+
+def test_an_unresolvable_token_is_counted_as_unresolved(
+    merchant_client,
+    migrator_engine,
+):
+    """And the response is still the ordinary expired page.
+
+    A refusal that said "that token does not exist, and you are
+    throttled for asking" would confirm the first half.
+    """
+
+    with migrator_engine.begin() as connection:
+        before = connection.execute(
+            text(
+                "SELECT count(*) FROM "
+                "payflow.source_throttle_attempts "
+                "WHERE scope = 'checkout_unresolved'"
+            )
+        ).scalar_one()
+
+    # Correctly shaped and certainly not issued: 32 random bytes.
+    token = "pf_cs_" + secrets.token_urlsafe(32)[:43]
+
+    response = merchant_client.get(f"/checkout/{token}")
+
+    assert response.status_code == 404
+    assert "no longer works" in response.text
+
+    with migrator_engine.begin() as connection:
+        after = connection.execute(
+            text(
+                "SELECT count(*) FROM "
+                "payflow.source_throttle_attempts "
+                "WHERE scope = 'checkout_unresolved'"
+            )
+        ).scalar_one()
+
+    assert after == before + 1

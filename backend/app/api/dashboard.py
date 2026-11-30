@@ -97,6 +97,7 @@ from app.services.checkout_sessions import (
     CheckoutOrderUnavailable,
     CheckoutRejected,
     CheckoutServiceError,
+    CheckoutSessionActive,
     CheckoutUnavailable,
     create_checkout_session,
     database_now,
@@ -844,6 +845,20 @@ def create_checkout_view(
     lifetime = _integer(form, "lifetime_minutes", 30)
     return_url = _one(form, "return_url") or None
 
+    # Phase 7G.19. Explicit intent to cancel a live checkout
+    # link, read from a form control rather than inferred.
+    #
+    # An unchecked HTML checkbox submits NOTHING, so absence has
+    # to mean false -- which is the safe direction and the reason
+    # the control is a checkbox rather than a hidden field. A
+    # merchant who does not tick it gets a refusal and their
+    # payer's link keeps working.
+    replace_active = _one(form, "replace_active_session") in (
+        "on",
+        "true",
+        "1",
+    )
+
     # Read before creating, so the confirmation page can name the
     # order the way the merchant named it. Tenant-scoped, and a
     # miss falls through to the service's own refusal rather than
@@ -863,6 +878,7 @@ def create_checkout_view(
             order_id=order_id,
             lifetime_minutes=lifetime,
             return_url=return_url,
+            replace_active_session=replace_active,
         )
 
         url = (
@@ -914,6 +930,31 @@ def create_checkout_view(
                 notice_tone="refused",
             ),
             code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except CheckoutSessionActive as active:
+        # Phase 7G.19. The payer's link is untouched, and the
+        # service has recorded the refusal in the audit trail, so
+        # this path COMMITS that one row rather than discarding
+        # it. Nothing else was written.
+        db.commit()
+
+        metrics.CHECKOUT_SESSIONS.increment(
+            path="dashboard",
+            outcome="order_unavailable",
+        )
+
+        return _again(
+            organization_id,
+            name,
+            session_token,
+            (
+                "This order already has a checkout link that "
+                "still works, valid until "
+                f"{active.expires_at:%Y-%m-%d %H:%M} UTC. "
+                "Tick “Replace the existing link” to "
+                "cancel it and issue a new one."
+            ),
         )
 
     except (

@@ -665,12 +665,25 @@ def order_page(
             "Shown as a button the payer presses, never as an "
             "automatic redirect.</span>"
             "</p>"
+            '<p class="field field--check">'
+            '<label class="field__label" '
+            'for="replace_active_session">'
+            '<input id="replace_active_session" '
+            'name="replace_active_session" type="checkbox" '
+            'value="on"> '
+            "Replace the existing link</label>"
+            '<span class="field__hint">Only needed if this order '
+            "already has a link that still works. Ticking this "
+            "stops that link working immediately, including for "
+            "a payer who has it open.</span>"
+            "</p>"
             '<p class="row-actions">'
             '<button class="button button--inline" '
             'type="submit">Create checkout link</button></p>'
-            '<p class="field__hint">Creating a link cancels any '
-            "link still open for this order, so only the newest "
-            "one works.</p>"
+            '<p class="field__hint">An order can have one '
+            "working link at a time. If one is still valid, "
+            "creating another is refused unless you tick the "
+            "box above.</p>"
             "</fieldset>"
             "</form>",
             base=base,

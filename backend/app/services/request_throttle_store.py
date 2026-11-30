@@ -40,9 +40,9 @@ from datetime import datetime
 from sqlalchemy import func, insert, select
 from sqlalchemy.orm import Session
 
-from app.models.refund_throttle import (
-    REFUND_RATE_SCOPES,
-    RefundThrottleAttempt,
+from app.models.request_throttle import (
+    SCOPES,
+    RequestThrottleAttempt,
 )
 from app.payments.refund_rate_policy import MAX_SUBJECT_CHARS
 
@@ -60,7 +60,7 @@ __all__ = [
 # The Core table, not the mapped class. Using the Table keeps the
 # unit of work out of the picture entirely, so no flush can turn
 # an append into an ORM insert with RETURNING.
-TABLE = RefundThrottleAttempt.__table__
+TABLE = RequestThrottleAttempt.__table__
 
 #: Exactly the columns the runtime role may write.
 INSERT_COLUMNS = ("organization_id", "scope", "subject")
@@ -78,8 +78,15 @@ def _validate(organization_id, scope, subject) -> None:
     if not isinstance(organization_id, uuid.UUID):
         raise TypeError("organization_id must be a UUID")
 
-    if scope not in REFUND_RATE_SCOPES:
-        raise ValueError(f"Unknown refund rate scope: {scope!r}")
+    # Validated against THIS table's tuple, not the union. A
+    # tenant-less scope such as `checkout_source` is a legitimate
+    # rate-limit scope and an illegitimate row here, because this
+    # table's organization_id is NOT NULL and under the tenant
+    # policy. The store is where that distinction is enforced.
+    if scope not in SCOPES:
+        raise ValueError(
+            f"Scope {scope!r} is not a tenant-scoped throttle scope"
+        )
 
     if type(subject) is not str or not subject:
         raise ValueError("subject must be a non-empty string")
@@ -136,7 +143,7 @@ def insert_statement(
 
     ``.inline()`` is load-bearing, not decoration. Without it
     SQLAlchemy appends ``RETURNING payflow.
-    refund_throttle_attempts.id`` to fetch the server-generated
+    request_throttle_attempts.id`` to fetch the server-generated
     primary key, which this role has no ``SELECT`` privilege on,
     so every append is refused with SQLSTATE 42501 -- and because
     the limiter fails closed, every refund would then answer 503.

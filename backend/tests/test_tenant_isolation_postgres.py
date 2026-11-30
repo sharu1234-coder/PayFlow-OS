@@ -97,7 +97,7 @@ PROTECTED_TABLES = (
     # made from, or leak, another tenant's traffic -- and
     # because a limiter whose state were cross-tenant would let
     # one merchant deny another.
-    "refund_throttle_attempts",
+    "request_throttle_attempts",
 )
 
 STAGE_TWO_TABLES = (

@@ -1,0 +1,210 @@
+"""The closed set of rate-limit bucket namespaces.
+
+Phase 7G.19.
+
+This module exists so there is exactly one place that knows which
+buckets the system has. It imports nothing from the rest of the
+application, which is what lets both policy modules and both
+models depend on it without a cycle.
+
+Why it was extracted
+--------------------
+Phase 7G.18 declared the four refund scopes inside
+``refund_rate_policy``, and ``RateLimitRule`` validated against
+that tuple. The arithmetic in that module was always generic, but
+the *validation* was not: the first attempt at Phase 7G.19 built a
+rule for ``order_org`` and the shipped dataclass refused it with
+"Unknown refund rate scope". Widening the tuple in place would
+have been worse, because ``DEFAULT_RULES`` is derived from it and
+every new scope would have silently acquired a refund default.
+
+So the vocabulary moved here and the defaults stayed where they
+belong: refund defaults in ``refund_rate_policy``, everything
+else in ``surface_rate_policy``.
+
+The two groups, and why the line is where it is
+-----------------------------------------------
+:data:`TENANT_SCOPES` are counters whose subject has an
+**authorized tenant**. They live in
+``payflow.request_throttle_attempts``, which carries
+``organization_id NOT NULL`` and is under the ``tenant_scope``
+row-level security policy, so one tenant's limiter state can
+neither be read from nor written by another.
+
+:data:`SOURCE_SCOPES` are counters whose subject has **no
+tenant** -- a client address behind an unauthenticated request.
+They live in ``payflow.source_throttle_attempts``, which has no
+tenant column and no policy, because there is nothing to confine
+them to. Their subjects are keyed digests rather than clear text,
+because a client address is personal data.
+
+The division is by tenant boundary, not by surface. A hosted
+checkout request appears in both groups: once per resolved
+session in the tenant-scoped table, and once per client address
+in the tenant-less one.
+
+Both tuples are **sorted**, and that is load-bearing rather than
+tidy: every enforcement call site takes its advisory locks in
+this order, and one fixed order across all of them is the whole
+of the deadlock argument.
+"""
+
+from __future__ import annotations
+
+
+__all__ = [
+    "SCOPE_REFUND_ORG",
+    "SCOPE_REFUND_ACTOR",
+    "SCOPE_REFUND_PAYMENT",
+    "SCOPE_REFUND_DENIED",
+    "SCOPE_ORDER_ORG",
+    "SCOPE_ORDER_ACTOR",
+    "SCOPE_ORDER_DENIED",
+    "SCOPE_CHECKOUT_CREATE_ORG",
+    "SCOPE_CHECKOUT_CREATE_ACTOR",
+    "SCOPE_CHECKOUT_CREATE_ORDER",
+    "SCOPE_CHECKOUT_REQUEST_SESSION",
+    "SCOPE_CHECKOUT_SOURCE",
+    "SCOPE_CHECKOUT_UNRESOLVED",
+    "SCOPE_LOGIN_IDENTIFIER",
+    "SCOPE_LOGIN_SOURCE",
+    "REFUND_SCOPES",
+    "ORDER_SCOPES",
+    "CHECKOUT_CREATE_SCOPES",
+    "CHECKOUT_REQUEST_SCOPES",
+    "CHECKOUT_SOURCE_SCOPES",
+    "LOGIN_SCOPES",
+    "TENANT_SCOPES",
+    "SOURCE_SCOPES",
+    "ALL_SCOPES",
+]
+
+
+# ---------------------------------------------------------------
+# Refunds, Phase 7G.18
+# ---------------------------------------------------------------
+
+#: A whole tenant. Bounds a tenant's total burst, including the
+#: burst a leaked credential can produce.
+SCOPE_REFUND_ORG = "refund_org"
+
+#: One credential. Deliberately tighter than the organization,
+#: because the unit of compromise is a credential.
+SCOPE_REFUND_ACTOR = "refund_actor"
+
+#: One payment.
+SCOPE_REFUND_PAYMENT = "refund_payment"
+
+#: Refused refund requests only.
+SCOPE_REFUND_DENIED = "refund_denied"
+
+
+# ---------------------------------------------------------------
+# Payment-order creation, Phase 7G.19
+# ---------------------------------------------------------------
+
+SCOPE_ORDER_ORG = "order_org"
+SCOPE_ORDER_ACTOR = "order_actor"
+
+#: Refused order requests only. Bounds reference-collision
+#: probing through the 409 that a duplicate merchant reference
+#: produces.
+SCOPE_ORDER_DENIED = "order_denied"
+
+
+# ---------------------------------------------------------------
+# Checkout-session creation, Phase 7G.19
+# ---------------------------------------------------------------
+
+SCOPE_CHECKOUT_CREATE_ORG = "checkout_create_org"
+SCOPE_CHECKOUT_CREATE_ACTOR = "checkout_create_actor"
+
+#: One order. The tightest ceiling in the system, because before
+#: Phase 7G.19 every call to create a session superseded the open
+#: one and so cancelled the URL a payer was holding.
+SCOPE_CHECKOUT_CREATE_ORDER = "checkout_create_order"
+
+
+# ---------------------------------------------------------------
+# The hosted checkout, Phase 7G.19
+# ---------------------------------------------------------------
+
+#: One resolved checkout session, across page, status and pay.
+SCOPE_CHECKOUT_REQUEST_SESSION = "checkout_request_session"
+
+#: One client address. Tenant-less.
+SCOPE_CHECKOUT_SOURCE = "checkout_source"
+
+#: One client address, counted only for checkout tokens that do
+#: not resolve. Tenant-less. This bounds database read cost, not
+#: token secrecy.
+SCOPE_CHECKOUT_UNRESOLVED = "checkout_unresolved"
+
+
+# ---------------------------------------------------------------
+# Login, Phase 7G.10
+# ---------------------------------------------------------------
+
+SCOPE_LOGIN_IDENTIFIER = "login_identifier"
+SCOPE_LOGIN_SOURCE = "login_source"
+
+
+# ---------------------------------------------------------------
+# Groups
+# ---------------------------------------------------------------
+
+REFUND_SCOPES = tuple(
+    sorted(
+        (
+            SCOPE_REFUND_ACTOR,
+            SCOPE_REFUND_DENIED,
+            SCOPE_REFUND_ORG,
+            SCOPE_REFUND_PAYMENT,
+        )
+    )
+)
+
+ORDER_SCOPES = tuple(
+    sorted((SCOPE_ORDER_ACTOR, SCOPE_ORDER_DENIED, SCOPE_ORDER_ORG))
+)
+
+CHECKOUT_CREATE_SCOPES = tuple(
+    sorted(
+        (
+            SCOPE_CHECKOUT_CREATE_ACTOR,
+            SCOPE_CHECKOUT_CREATE_ORDER,
+            SCOPE_CHECKOUT_CREATE_ORG,
+        )
+    )
+)
+
+CHECKOUT_REQUEST_SCOPES = (SCOPE_CHECKOUT_REQUEST_SESSION,)
+
+CHECKOUT_SOURCE_SCOPES = tuple(
+    sorted((SCOPE_CHECKOUT_SOURCE, SCOPE_CHECKOUT_UNRESOLVED))
+)
+
+LOGIN_SCOPES = tuple(
+    sorted((SCOPE_LOGIN_IDENTIFIER, SCOPE_LOGIN_SOURCE))
+)
+
+
+#: Every scope ``payflow.request_throttle_attempts`` admits.
+TENANT_SCOPES = tuple(
+    sorted(
+        REFUND_SCOPES
+        + ORDER_SCOPES
+        + CHECKOUT_CREATE_SCOPES
+        + CHECKOUT_REQUEST_SCOPES
+    )
+)
+
+#: Every scope ``payflow.source_throttle_attempts`` admits.
+SOURCE_SCOPES = tuple(sorted(LOGIN_SCOPES + CHECKOUT_SOURCE_SCOPES))
+
+#: Everything a ``RateLimitRule`` may name. Deliberately the
+#: union of both tables: a rule is arithmetic and does not care
+#: which table its counters land in, while the *stores* each
+#: validate against their own table's tuple, so a scope still
+#: cannot be written to the wrong table.
+ALL_SCOPES = tuple(sorted(TENANT_SCOPES + SOURCE_SCOPES))

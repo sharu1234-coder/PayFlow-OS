@@ -158,12 +158,38 @@ well — so that a retry after a timeout sends the same key.
 The `200` versus `201` is how you tell a replay from a creation
 without comparing anything.
 
-### Checkout sessions do not take an idempotency key
+### Checkout sessions: idempotency, and what changed in Phase 7G.19
 
-They do not need one. Creating a session for an order that already
-has an open one **cancels the old one** and returns a new URL. So
-retrying is safe by construction: you get a working link, and only
-the newest link works.
+**Before Phase 7G.19**, this section said checkout sessions needed
+no idempotency key, because creating a session for an order that
+already had an open one cancelled the old one and returned a new
+URL — so retrying was "safe by construction". That reasoning no
+longer holds: the cancel-and-replace behaviour is no longer
+automatic (see [§4, Create](#create-1)), so a bare retry that lands
+on an order with a still-active session now gets
+`409 checkout_session_active` instead of a second link.
+
+An `Idempotency-Key` on this endpoint is **optional**, unlike on
+order creation where it is required — this endpoint's natural
+replay key, the token itself, does not exist until after creation,
+so there was never a *requirement* for a header-level key the way
+there is for an order. If you send one:
+
+| Situation | Response |
+| --- | --- |
+| First call | `201` with the new session |
+| Same key, same body | `200` with the **original** session, `checkout_url: null` |
+| Same key, different body | `409 idempotency_key_reused` |
+
+If you do not send one, every call is independent, and whether a
+retry succeeds, is refused, or replaces a link depends on
+`replace_active_session` and on whether a session is still active
+— see the compatibility note under [§4, Create](#create-1).
+
+A replay's `checkout_url` is `null` for the same reason it is on
+the original response a second time would otherwise require
+storing: only the token's digest is kept, so there is no copy to
+hand back.
 
 ### The hosted checkout page cannot double-charge
 
@@ -307,6 +333,7 @@ payment stays `processing` and the order stays blocked — see
 ```bash
 curl -s -X POST http://127.0.0.1:8000/api/v1/merchant/checkout-sessions \
   -H 'Authorization: Bearer YOUR_KEY' \
+  -H 'Idempotency-Key: checkout-2026-1130-attempt-1' \
   -H 'Content-Type: application/json' \
   -d '{
         "order_id": "3f1a7c20-9e4b-4d58-8a21-5bc0e7d41f93",
@@ -323,16 +350,70 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/merchant/checkout-sessions \
   "checkout_url": "http://127.0.0.1:8000/checkout/pf_cs_9mK2xQ...",
   "expires_at": "2026-11-28T10:05:49.702376+00:00",
   "created_at": "2026-11-28T09:35:49.702376+00:00",
-  "return_url": "https://your-shop.example/thank-you"
+  "return_url": "https://your-shop.example/thank-you",
+  "replayed": false,
+  "replaced_active_session": false
 }
 ```
 
 **`checkout_url` is returned once.** It contains the session
 token, which we store only as a digest. Redirect your payer to it
 immediately; do not log it, do not email it to yourself, and do
-not put it in a page your analytics can read. If you lose it,
-create another session — it is free and it invalidates the old
-one.
+not put it in a page your analytics can read.
+
+#### Compatibility note (Phase 7G.19)
+
+**Before this phase**, a second call on an order that already
+had an open session **silently cancelled it** and minted a new
+one. That is no longer true, and if your integration relied on
+it, this is a breaking change:
+
+If the order already has an **active** (open and unexpired)
+session, a plain call like the one above now answers
+**`409 checkout_session_active`** and does **not** touch the
+existing session. Your payer's link keeps working. To get the
+old behaviour back deliberately, add
+`"replace_active_session": true` to the request body — this
+cancels the active session and mints a new one, exactly as every
+call used to:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/v1/merchant/checkout-sessions \
+  -H 'Authorization: Bearer YOUR_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "order_id": "3f1a7c20-9e4b-4d58-8a21-5bc0e7d41f93",
+        "replace_active_session": true
+      }'
+```
+
+If the order's session has merely **expired** (open but past
+`expires_at`), it is still cleared automatically with no flag
+needed: that link had already stopped working, so clearing it is
+not destructive to anything.
+
+**Why this changed.** Before 7G.19, a leaked API key could
+invalidate a payer's live checkout link with a single repeatable
+request, at no cost and leaving no trace that distinguished it
+from ordinary use. The old behaviour is still available — it now
+has to be asked for, and asking for it is recorded in the audit
+trail (`checkout_session.created` with `"replace_active_session":
+true`), while a refusal is recorded too
+(`checkout_session.denied`), so either way there is a record of
+who tried to replace a payer's link and when.
+
+**`Idempotency-Key` is optional** on this endpoint, unlike on
+`POST /payment-orders` where it is required. Send one and a retry
+with the *same key and the same body* resolves the original
+session rather than creating a second one — `replayed: true` in
+the response, and `checkout_url: null`, because the one copy of
+the token was already returned to the request that created the
+session and cannot be produced again from what we store (only its
+digest). The same key with a *different* body is refused with
+`409 idempotency_key_reused`. If you do not send a key, every
+call is a fresh request as far as this endpoint is concerned, and
+the active-session rule above is what stands between you and a
+duplicate link.
 
 `lifetime_minutes` is 5–1440, default 30.
 
@@ -476,8 +557,10 @@ Every error carries a stable `code` beside a message. **Branch on
 | 409 | `order_reference_taken` | Pick a different `merchant_order_reference`. |
 | 409 | `idempotency_key_reused` | Same key, different body. Use a new key. |
 | 409 | `order_not_payable` | The order is already paid or cancelled. |
+| 409 | `checkout_session_active` | This order already has a working link. Resend with `replace_active_session: true` to cancel it, or let it expire. Phase 7G.19. |
 | 422 | `invalid_request` | The message names the problem. |
 | 422 | *(validation detail)* | A field failed validation; `loc` names it. |
+| 429 | `rate_limited` | Too many requests. Wait for the interval in `Retry-After` and retry. See [§10](#10-rate-limits). |
 | 503 | `unavailable` | Retry with backoff. Nothing was created. |
 
 ### An unknown object and someone else's object read the same
@@ -693,10 +776,16 @@ Cache-Control: no-store
 {
   "detail": {
     "code": "rate_limited",
-    "message": "Too many refund requests. Retry after the interval in the Retry-After header."
+    "message": "Too many requests. Retry after the interval in the Retry-After header."
   }
 }
 ```
+
+(As of Phase 7G.19, `rate_limited` is the one code used across
+every limited endpoint — see [§10](#10-rate-limits) — so the
+wording no longer names "refund" specifically. The code is what
+your integration should branch on; the message may be improved at
+any time.)
 
 **Honour `Retry-After`.** It is a whole number of seconds and it
 is never `0`. Waiting that long is enough to regain capacity.
@@ -774,10 +863,62 @@ reconciling today, `amount_minor_units` is the whole figure.
 
 ## 10. Rate limits
 
-**None enforced today.** Do not read that as a licence: it is a
-known gap, recorded in the Phase 7G.16 report §9, and it will
-arrive before any live environment. Build retry with backoff now
-and you will not have to revisit it.
+**Enforced on four of this API's endpoints, as of Phase 7G.19.**
+Every other endpoint — every `GET`, and the webhook-receiving
+side entirely — is **not yet limited**. That is still a known
+gap; do not read coverage on some endpoints as coverage on all of
+them.
+
+| Endpoint | Limited since |
+| --- | --- |
+| `POST /payment-orders` | Phase 7G.19 |
+| `POST /checkout-sessions` | Phase 7G.19 |
+| `POST /payments/{id}/refunds` | Phase 7G.18 |
+| The hosted checkout (`GET`/`POST /checkout/...`) | Phase 7G.19 |
+
+A request over a limit answers **429** with a `Retry-After`
+header and `{"detail": {"code": "rate_limited", ...}}` — see the
+refund section's example above, which is now representative of
+every limited endpoint. **Honour `Retry-After`**: it is a whole
+number of seconds, never `0`, and it is the only thing in the
+response you should act on. It does not say which limit you hit
+or how large it is, on any endpoint; that is deliberate.
+
+**A throttled request does nothing**, on every limited endpoint:
+no order, no checkout session, no refund reservation, no provider
+call. It is safe to retry — with the same `Idempotency-Key` where
+one applies.
+
+**An idempotent replay still consumes capacity.** A limiter that
+could be stepped around by replaying a key you already used would
+not be a limiter.
+
+**Limits are per account and per credential**, tighter on the
+credential: the unit of compromise is a key, not your whole
+account. Checkout-session creation is additionally limited **per
+order**, because repeated creation is what can disrupt a link
+your payer is holding — see the compatibility note under
+[§4, Create](#create-1). These are our own numbers; no payment
+provider we checked publishes one for order or checkout-session
+creation, and only one (Cashfree) publishes anything for refunds,
+which our default is well under.
+
+**The hosted checkout polls its own status endpoint** roughly
+every 2.5 seconds while a payment is pending. That is accounted
+for in its limit, which sits well above that rate. If you embed
+the checkout page yourself rather than redirecting to it, you do
+not need to do anything differently — the page's own script
+already backs off if it is ever throttled.
+
+**If the limiter itself cannot be reached**, the request it
+would have decided is refused with `503 unavailable` rather than
+allowed through unmetered. That applies to every limited
+endpoint, not only refunds: each one moves state (money, a
+checkout link, or an order) that is not permitted to change
+without its limiter able to answer.
+
+If you need higher limits for a specific account, ask. They are
+configuration, not code.
 
 ---
 

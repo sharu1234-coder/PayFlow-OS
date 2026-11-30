@@ -604,8 +604,29 @@ def test_the_reference_pattern_is_identical():
 
 
 def test_the_audit_vocabulary_matches_the_migration():
-    assert vocabulary.EVENT_TYPES == migration.EVENT_TYPES
+    """Subject types are still this migration's.
+
+    Event types are NOT: Phase 7G.19's e6b2f04d8a17 widened that
+    CHECK by one value for `checkout_session.denied`, so this
+    migration is no longer its last author. The full comparison
+    lives in `tests/test_payment_audit_migration.py`, which
+    loads the current author and pins the delta to exactly one
+    value. What is asserted here is the part this migration still
+    owns, plus that the only difference is the one Phase 7G.19
+    added -- so a THIRD author could not appear without failing
+    one of the two.
+    """
+
     assert vocabulary.SUBJECT_TYPES == migration.SUBJECT_TYPES
+
+    assert (
+        set(vocabulary.EVENT_TYPES) - set(migration.EVENT_TYPES)
+        == {"checkout_session.denied"}
+    )
+    assert (
+        set(migration.EVENT_TYPES) - set(vocabulary.EVENT_TYPES)
+        == set()
+    )
 
 
 def test_the_model_and_migration_declare_the_same_checks():

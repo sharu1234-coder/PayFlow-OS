@@ -102,6 +102,13 @@ from app.payments.refund_policy import (
     derive_refund_posture,
     refundable_balance,
 )
+from app.services.surface_throttle import (
+    RequestRateLimited,
+    RequestThrottleUnavailable,
+    enforce_checkout_create_limits,
+    enforce_order_create_limits,
+    record_order_denial,
+)
 from app.services.refunds import (
     RefundConflict,
     RefundUnresolved,
@@ -117,10 +124,12 @@ from app.payments.contracts import (
 )
 from app.services.checkout_sessions import (
     CheckoutAccessDenied,
+    CheckoutIdempotencyConflict,
     CheckoutNotFound,
     CheckoutOrderUnavailable,
     CheckoutRejected,
     CheckoutServiceError,
+    CheckoutSessionActive,
     CheckoutUnavailable,
     create_checkout_session,
     read_checkout_session,
@@ -223,9 +232,27 @@ CODES = {
     # bucket was hit: the limits are the shape of the control.
     # The wait is in the Retry-After header, which is the place
     # a client should read it from.
+    #
+    # Phase 7G.19 generalised the wording. It previously said
+    # "Too many refund requests", which became wrong when order
+    # creation and checkout creation started using the same code.
+    # The code itself is unchanged, so an integrator branching on
+    # `code` is unaffected; only the prose moved, which this
+    # dictionary's own header says may happen at any time.
     "rate_limited": (
-        "Too many refund requests. Retry after the interval in "
-        "the Retry-After header."
+        "Too many requests. Retry after the interval in the "
+        "Retry-After header."
+    ),
+    # Phase 7G.19. An active checkout session already exists on
+    # this order and the caller did not ask to replace it.
+    #
+    # The message names the remedy because the remedy is safe to
+    # name: it tells the caller how to do deliberately what it
+    # must no longer do by accident.
+    "checkout_session_active": (
+        "This order already has an active checkout session. "
+        "Resend with replace_active_session set to true to "
+        "cancel it and issue a new link, or let it expire."
     ),
 }
 
@@ -251,6 +278,26 @@ def _fail(
         detail={"code": code, "message": CODES[code]},
         headers=headers,
     )
+
+
+def _record_order_denial(db, organization_id) -> None:
+    """Count one refused order request, then commit it.
+
+    Separate from the service's own transaction handling because
+    the refusal path has already rolled back: the counter row
+    must be written and committed on its own, or it would be
+    discarded with the request it is meant to count.
+
+    Swallows its own failure. The request is already being
+    refused, and turning a counter write into a second, different
+    failure would replace a precise refusal with a vague one.
+    """
+
+    try:
+        record_order_denial(db, organization_id=organization_id)
+        db.commit()
+    except Exception:
+        db.rollback()
 
 
 def _no_store(response: Response) -> None:
@@ -347,6 +394,20 @@ class CreateCheckoutRequest(BaseModel):
         ),
     )
 
+    replace_active_session: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Whether to cancel an active checkout session on "
+            "this order and issue a new link. Defaults to "
+            "false, in which case an active session causes a "
+            "409 checkout_session_active and the payer's "
+            "existing link keeps working. Cancelling a live "
+            "link is destructive to a payment in progress, so "
+            "it has to be asked for."
+        ),
+    )
+
 
 # ---------------------------------------------------------------
 # Response models.
@@ -398,15 +459,29 @@ class CheckoutResponse(BaseModel):
     created the session. It contains the session token, which is
     never stored in a retrievable form and never returned again;
     a test asserts the retrieval route's model has no such field.
+
+    **Phase 7G.19.** It is therefore ``null`` on an idempotent
+    replay, together with ``replayed: true``. That is not a
+    degraded response, it is the only honest one: the token's one
+    copy went to the request that created the session, and the
+    alternative -- storing a working bearer token so it could be
+    handed back -- is what this schema refuses to do.
     """
 
     id: uuid.UUID
     order_id: uuid.UUID
     status: str
-    checkout_url: str
+    checkout_url: str | None
     expires_at: str
     created_at: str
     return_url: str | None
+    #: True when this response describes a session an earlier
+    #: request created, resolved through the Idempotency-Key.
+    #: Nothing was written and no payer's link was invalidated.
+    replayed: bool = False
+    #: True when an active session was cancelled to make room
+    #: for this one, which happens only when the caller asked.
+    replaced_active_session: bool = False
 
 
 class CheckoutDetailResponse(BaseModel):
@@ -674,6 +749,53 @@ def create_order_api(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
         ) from None
 
+    # Phase 7G.19, gap G29. Enforced here, which is AFTER
+    # authentication and authorization -- `require_api_scope` has
+    # already run as a dependency -- and BEFORE the idempotent
+    # replay lookup inside the service.
+    #
+    # After authorization, because a limiter keyed on an
+    # organization the caller has not proved it may act for would
+    # itself be a tenant-isolation hole: a caller could burn a
+    # known merchant's quota and deny them order creation.
+    #
+    # Before the replay lookup, so an idempotent replay consumes
+    # capacity. A limiter after that lookup is trivially
+    # bypassed: one valid key plus one completed order would buy
+    # unlimited requests.
+    #
+    # `enforce_order_create_limits` COMMITS, so no tenant binding
+    # survives it. That is safe here because
+    # `create_payment_order_idempotent` binds the tenant itself.
+    try:
+        enforce_order_create_limits(
+            db,
+            organization_id=principal.organization_id,
+            actor_subject=principal.key_identifier,
+        )
+
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        raise _fail(
+            "rate_limited",
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            retry_after=limited.retry_after_seconds,
+        ) from None
+
+    except RequestThrottleUnavailable:
+        db.rollback()
+
+        # Fail closed. The limiter and the order table share one
+        # PostgreSQL instance, so a limiter that cannot write is
+        # a database that cannot take the order either: failing
+        # open would buy nothing. See
+        # app/services/surface_throttle.py.
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
     try:
         result = create_payment_order_idempotent(
             db,
@@ -711,6 +833,14 @@ def create_order_api(
 
     except PaymentOrderReferenceConflict:
         db.rollback()
+
+        # Counted against the probing bucket. A caller
+        # discovering which merchant references are already taken
+        # does so through this 409, and nothing else about the
+        # response differs from a legitimate collision -- so the
+        # bound is on the RATE of refusals rather than on what
+        # they reveal.
+        _record_order_denial(db, principal.organization_id)
 
         raise _fail(
             "order_reference_taken",
@@ -951,6 +1081,20 @@ def create_checkout_api(
     payload: CreateCheckoutRequest,
     request: Request,
     response: Response,
+    idempotency_key: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+        min_length=10,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9_-]{10,128}$",
+        description=(
+            "Optional. Retrying with the same key and the same "
+            "body returns the original session instead of "
+            "creating a second one. The replay carries no "
+            "checkout_url: the token is shown once and only its "
+            "digest is stored."
+        ),
+    ),
     principal: MerchantApiPrincipal = Depends(
         require_api_scope("payments.create")
     ),
@@ -958,16 +1102,54 @@ def create_checkout_api(
 ) -> CheckoutResponse:
     """Mint a checkout URL and return it exactly once.
 
-    Creating a session for an order that already has an open one
-    **supersedes** it: the previous URL stops working immediately.
-    That is what a merchant asking for a second link means, and it
-    is safer than two live links for one amount.
+    **Changed in Phase 7G.19.** An order that already has an
+    ACTIVE session now causes ``409 checkout_session_active``
+    unless ``replace_active_session`` is true. It previously
+    cancelled that session silently, which meant one request
+    could invalidate a checkout URL a payer was looking at.
+    Replacement still does exactly what it did; it has to be
+    asked for. An expired-but-open session is still cleared
+    without asking, because that link had already stopped
+    working.
 
     ``checkout_url`` contains the session token. It is returned
-    here and never again, because only its SHA-256 is stored.
+    here and never again, because only its SHA-256 is stored --
+    which is also why an idempotent replay returns the session
+    without a URL.
     """
 
     _no_store(response)
+
+    # Phase 7G.19, gap G29. After authorization, before the
+    # replay lookup and before any write. See
+    # `create_order_api` for why that ordering, and
+    # app/services/surface_throttle.py for the per-order ceiling,
+    # which is the tightest in the system because this endpoint
+    # is the one that can invalidate a payer's link.
+    try:
+        enforce_checkout_create_limits(
+            db,
+            organization_id=principal.organization_id,
+            actor_subject=principal.key_identifier,
+            order_id=payload.order_id,
+        )
+
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        raise _fail(
+            "rate_limited",
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            retry_after=limited.retry_after_seconds,
+        ) from None
+
+    except RequestThrottleUnavailable:
+        db.rollback()
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
 
     try:
         issued = create_checkout_session(
@@ -977,9 +1159,17 @@ def create_checkout_api(
             order_id=payload.order_id,
             lifetime_minutes=payload.lifetime_minutes,
             return_url=payload.return_url,
+            replace_active_session=payload.replace_active_session,
+            idempotency_key=idempotency_key,
         )
 
-        url = _checkout_url(request, issued.token)
+        # A replay carries no token, so there is no URL to build.
+        # The response field is optional for exactly this case.
+        url = (
+            None
+            if issued.token is None
+            else _checkout_url(request, issued.token)
+        )
 
         db.commit()
 
@@ -1006,6 +1196,42 @@ def create_checkout_api(
 
         raise _fail(
             "order_not_payable",
+            status.HTTP_409_CONFLICT,
+        ) from None
+
+    except CheckoutSessionActive:
+        # Phase 7G.19. The payer's existing link is UNTOUCHED.
+        #
+        # COMMITTED, not rolled back, and this is the one refusal
+        # path in this module that commits. The service records
+        # the denial in the audit trail and then raises, having
+        # written nothing else -- no session, no supersede. A
+        # rollback here would discard that audit row, and the
+        # product owner required this intent to be auditable, so
+        # the row is the deliverable. The commit therefore
+        # persists exactly one audit event and no state change.
+        db.commit()
+
+        metrics.CHECKOUT_SESSIONS.increment(
+            path="api",
+            outcome="order_unavailable",
+        )
+
+        raise _fail(
+            "checkout_session_active",
+            status.HTTP_409_CONFLICT,
+        ) from None
+
+    except CheckoutIdempotencyConflict:
+        db.rollback()
+
+        metrics.CHECKOUT_SESSIONS.increment(
+            path="api",
+            outcome="denied",
+        )
+
+        raise _fail(
+            "idempotency_key_reused",
             status.HTTP_409_CONFLICT,
         ) from None
 
@@ -1073,6 +1299,12 @@ def create_checkout_api(
         outcome="created",
     )
 
+    if issued.replayed:
+        # A replay created nothing, so 200 rather than 201. The
+        # order-creation endpoint already uses this convention
+        # for the same reason.
+        response.status_code = status.HTTP_200_OK
+
     return CheckoutResponse(
         id=issued.id,
         order_id=issued.order_id,
@@ -1081,6 +1313,8 @@ def create_checkout_api(
         expires_at=issued.expires_at.isoformat(),
         created_at=issued.created_at.isoformat(),
         return_url=issued.return_url,
+        replayed=issued.replayed,
+        replaced_active_session=issued.replaced_active,
     )
 
 

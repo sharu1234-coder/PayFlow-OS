@@ -295,6 +295,11 @@ jobs:
           # the limiter is database-backed rather than in
           # process.
           PAYFLOW_REFUND_THROTTLE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.19, gap G29 extended beyond refunds: the
+          # order-creation, checkout-creation and hosted-checkout
+          # limiters, against real PostgreSQL on both throttle
+          # tables.
+          PAYFLOW_SURFACE_THROTTLE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
           # Refunds are off by default and switchable
           # independently of initiation, so CI turns them on
           # explicitly rather than inheriting the default.

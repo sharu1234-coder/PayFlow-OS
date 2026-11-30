@@ -52,11 +52,11 @@ CHECKOUTS = f"{SCHEMA}.checkout_sessions"
 
 REFUNDS = f"{SCHEMA}.payment_refunds"
 # Phase 7G.18, gap G29. The refund rate limiter's counters.
-REFUND_THROTTLE = f"{SCHEMA}.refund_throttle_attempts"
+REFUND_THROTTLE = f"{SCHEMA}.request_throttle_attempts"
 INBOX = f"{SCHEMA}.provider_event_inbox"
 ATTEMPTS = f"{SCHEMA}.payment_attempts"
 AUDIT = f"{SCHEMA}.audit_events"
-THROTTLE = f"{SCHEMA}.login_throttle_attempts"
+THROTTLE = f"{SCHEMA}.source_throttle_attempts"
 AUDIT_TRAIL = f"{SCHEMA}.payment_audit_events"
 
 TABLE_PRIVILEGES = (
@@ -171,6 +171,21 @@ RUNTIME_CHECKOUT_INSERT = frozenset({
     "created_by_user_id",
     "created_by_key_identifier",
     "return_url",
+    # Phase 7G.19. Insertable so a creation can record the key
+    # that made it; see RUNTIME_CHECKOUT_NO_UPDATE below for why
+    # they are deliberately not updatable.
+    "idempotency_key",
+    "idempotency_fingerprint",
+})
+
+# Phase 7G.19. The two idempotency columns the runtime may write
+# once and never change. A key that could be edited afterwards
+# would let a caller re-point another request's key at their own
+# session, which is the whole property the partial unique index
+# exists to provide.
+RUNTIME_CHECKOUT_IDEMPOTENCY = frozenset({
+    "idempotency_key",
+    "idempotency_fingerprint",
 })
 
 # Exactly the columns the merchant identity may name in an
@@ -1989,7 +2004,7 @@ def assert_refund_throttle(conn, measured) -> None:
         JOIN pg_namespace n ON n.oid = cl.relnamespace
         WHERE n.nspname = %s AND cl.relname = %s
         """,
-        (SCHEMA, "refund_throttle_attempts"),
+        (SCHEMA, "request_throttle_attempts"),
     ).fetchone()
 
     check(
@@ -2004,7 +2019,7 @@ def assert_refund_throttle(conn, measured) -> None:
         FROM pg_policies
         WHERE schemaname = %s AND tablename = %s
         """,
-        (SCHEMA, "refund_throttle_attempts"),
+        (SCHEMA, "request_throttle_attempts"),
     ).fetchall()
 
     check(
@@ -2366,10 +2381,68 @@ def assert_checkout_sessions(conn, measured) -> None:
         "created_by_user_id",
         "created_by_key_identifier",
         "return_url",
+        # Phase 7G.19. See RUNTIME_CHECKOUT_IDEMPOTENCY.
+        "idempotency_key",
+        "idempotency_fingerprint",
     ):
         check(
             f"runtime cannot UPDATE checkout {withheld}",
             withheld not in update_columns,
+        )
+
+    # And the columns must actually be readable, or the replay
+    # lookup fails closed on every request that carries a key.
+    select_columns = columns_with(
+        conn,
+        role=RUNTIME,
+        table=CHECKOUTS,
+        privilege="SELECT",
+    )
+
+    check(
+        "runtime can SELECT both checkout idempotency columns",
+        RUNTIME_CHECKOUT_IDEMPOTENCY <= select_columns,
+        str(sorted(RUNTIME_CHECKOUT_IDEMPOTENCY - select_columns)),
+    )
+
+    # The partial unique index is the guarantee itself, not an
+    # optimisation: without it two concurrent requests carrying
+    # the same key both pass the replay lookup and both insert.
+    row = conn.execute(
+        """
+        SELECT indexdef
+        FROM pg_indexes
+        WHERE schemaname = %s
+          AND indexname =
+            'uq_checkout_sessions_tenant_idempotency_key'
+        """,
+        (SCHEMA,),
+    ).fetchone()
+
+    check(
+        "the checkout idempotency index exists",
+        row is not None,
+    )
+
+    if row is not None:
+        index = row[0]
+
+        check(
+            "the checkout idempotency index is UNIQUE",
+            "UNIQUE" in index,
+            index,
+        )
+        check(
+            "it is tenant-qualified, so one merchant's key "
+            "cannot resolve to another's session",
+            "organization_id" in index,
+            index,
+        )
+        check(
+            "it is PARTIAL, so rows without a key are "
+            "unaffected",
+            "idempotency_key IS NOT NULL" in index,
+            index,
         )
 
     insert_columns = columns_with(
@@ -2380,7 +2453,7 @@ def assert_checkout_sessions(conn, measured) -> None:
     )
 
     check(
-        "runtime checkout INSERT is exactly the eleven columns "
+        "runtime checkout INSERT is exactly the thirteen columns "
         "the service emits",
         insert_columns == RUNTIME_CHECKOUT_INSERT,
         str(
@@ -2388,6 +2461,12 @@ def assert_checkout_sessions(conn, measured) -> None:
                 insert_columns ^ RUNTIME_CHECKOUT_INSERT
             )
         ),
+    )
+
+    check(
+        "runtime can INSERT both checkout idempotency columns",
+        RUNTIME_CHECKOUT_IDEMPOTENCY <= insert_columns,
+        str(sorted(RUNTIME_CHECKOUT_IDEMPOTENCY - insert_columns)),
     )
 
     for privilege in (
