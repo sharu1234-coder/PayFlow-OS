@@ -116,6 +116,13 @@ from app.services.refunds import (
     read_refund,
     request_refund,
 )
+from app.services.refund_event_processing import (
+    EventDisposition as RefundEventDisposition,
+    ProcessingConflict as RefundEventConflict,
+    ProcessingNotEnabled as RefundEventProcessingNotEnabled,
+    RefundEventNotFound,
+    synchronize_refund,
+)
 from app.services.refund_throttle import RefundRateLimited
 from app.payments.contracts import (
     MAX_MINOR_UNITS,
@@ -253,6 +260,13 @@ CODES = {
         "This order already has an active checkout session. "
         "Resend with replace_active_session set to true to "
         "cancel it and issue a new link, or let it expire."
+    ),
+    # Phase 7G.20, gap G31. A verified provider event names a
+    # state that contradicts this refund's own recorded state.
+    "refund_event_conflict": (
+        "A verified provider event conflicts with this refund's "
+        "recorded state. No change was made; this needs a look "
+        "rather than a retry."
     ),
 }
 
@@ -590,6 +604,22 @@ class RefundResponse(BaseModel):
     )
     created_at: datetime
     completed_at: datetime | None = None
+
+
+class RefundSynchronizationResponse(BaseModel):
+    id: uuid.UUID
+    status: str = Field(
+        description="pending, succeeded or failed, after applying "
+        "any verified provider events naming this refund."
+    )
+    provider_refund_id: str | None
+    events_applied: int = Field(
+        description=(
+            "How many verified events moved this refund's state. "
+            "0 means nothing new had arrived, not that the call "
+            "failed."
+        )
+    )
 
 
 class AccountResponse(BaseModel):
@@ -1653,4 +1683,82 @@ def read_refund_api(
         ).value,
         created_at=row["created_at"],
         completed_at=row["completed_at"],
+    )
+
+
+@router.post(
+    "/refunds/{refund_id}/synchronize",
+    response_model=RefundSynchronizationResponse,
+    summary="Apply verified refund events",
+    responses={
+        status.HTTP_404_NOT_FOUND: {
+            "description": "No such refund in this account"
+        },
+        status.HTTP_409_CONFLICT: {
+            "description": (
+                "A verified provider event conflicts with the "
+                "recorded refund state"
+            )
+        },
+    },
+)
+def synchronize_refund_api(
+    refund_id: uuid.UUID,
+    response: Response,
+    principal: MerchantApiPrincipal = Depends(
+        require_api_scope("payments.read")
+    ),
+    db: Session = Depends(get_db),
+) -> RefundSynchronizationResponse:
+    """Apply verified provider events for one refund.
+
+    The permission authorizes the request to look. The authority
+    for every state change this performs is a durable, previously
+    verified provider delivery -- the same contract
+    `POST .../payment-attempts/{id}/synchronize` already
+    publishes for payments.
+
+    A refund belonging to another account answers 404, the same
+    as `GET /refunds/{refund_id}`.
+    """
+
+    _no_store(response)
+
+    try:
+        receipt = synchronize_refund(
+            db,
+            organization_id=principal.organization_id,
+            refund_id=refund_id,
+        )
+
+        db.commit()
+
+    except RefundEventProcessingNotEnabled:
+        db.rollback()
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
+
+    except RefundEventNotFound:
+        db.rollback()
+        raise _fail(
+            "refund_not_found", status.HTTP_404_NOT_FOUND
+        ) from None
+
+    except RefundEventConflict:
+        db.rollback()
+        raise _fail(
+            "refund_event_conflict", status.HTTP_409_CONFLICT
+        ) from None
+
+    return RefundSynchronizationResponse(
+        id=receipt.refund_id,
+        status=receipt.status,
+        provider_refund_id=receipt.provider_refund_id,
+        events_applied=sum(
+            1
+            for item in receipt.events
+            if item.disposition is RefundEventDisposition.APPLIED
+        ),
     )

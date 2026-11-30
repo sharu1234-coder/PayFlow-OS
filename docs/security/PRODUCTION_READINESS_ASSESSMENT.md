@@ -991,7 +991,7 @@ comparing the rendered pages — plus `X-Frame-Options: DENY`,
 deployment decision with nowhere to be deployed.
 **Dependencies:** G2. **Complexity: S** once G2 exists.
 
-#### G31. A pending refund has no settlement path — NOT IMPLEMENTED
+#### G31. A pending refund has no settlement path — NARROWED, NOT CLOSED (Phase 7G.20)
 
 **Added 2026-11-29 (Phase 7G.17).** `app/services/refunds.py`
 exposes `settle_refund`, the runtime holds `UPDATE (status,
@@ -1041,6 +1041,41 @@ visible.
 above, and decide whether an unresolved refund should block the
 payment rather than the key. **Complexity: S** for the wiring,
 **S** for the block.
+
+**NARROWED, NOT CLOSED, by Phase 7G.20.** The first half is
+wired. `app/services/refund_event_processing.py` reads verified
+`refund.*` events for a refund's provider reference and applies
+each through `settle_refund`, the same way
+`app/services/provider_event_processing.py` already did for
+payments — read durable, previously verified evidence, apply it
+through the existing state machine, let that machine's own
+forward-only ranking decide duplicate, stale, applied or
+contradictory. `POST /refunds/{refund_id}/synchronize` is the
+merchant-facing entry point, gated the same way every sandbox-only
+surface in this system is. A refund the provider accepts as
+`pending` is no longer stuck: once a `refund.succeeded` or
+`refund.failed` event is verified and stored, synchronizing
+applies it, releases the held balance on failure, and writes the
+refund's own audit row exactly as a synchronous settlement would.
+
+`settle_refund` itself took no advisory lock — safe only because
+nothing outside a single-threaded test had ever called it
+concurrently. Two deliveries racing to settle the same refund
+could each have planned "apply" from the same pre-image and each
+run its audit and balance-release tail. Closed the same way the
+payment side closes the equivalent gap: a transaction-scoped
+advisory lock, in its own namespace, taken before every call.
+Proven by a concurrency test with two real threads: exactly one
+settles, the other finds it already done.
+
+**The second half is still open, unchanged and undecided**:
+whether an unresolved refund should block the *payment*, not just
+the idempotency key, remains a money-path decision this phase did
+not make, the same way Phase 7G.17A left it. Also still open: the
+dashboard has no control to trigger a synchronize (it is an API
+endpoint only, matching where every other refund route already
+lives), and there is still no automatic, unattended application of
+a verified event — a merchant (or their integration) must ask.
 
 #### G32. Refunds are unreachable from the dashboard — NOT IMPLEMENTED
 

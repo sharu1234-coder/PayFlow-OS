@@ -737,6 +737,27 @@ PROVIDER_EVENT_PROCESSING = counter(
     },
 )
 
+REFUND_EVENT_PROCESSING = counter(
+    "payflow_refund_event_processing_total",
+    "Verified provider events applied to refund state.",
+    {
+        "outcome": (
+            # A transition was applied from verified evidence.
+            "applied",
+            # The event named a state the refund already holds
+            # or has moved past.
+            "duplicate",
+            "stale",
+            # No local refund reference is waiting for events yet.
+            "unmatched",
+            # The event contradicts the stored state, or a
+            # concurrent writer won.
+            "conflict",
+            "error",
+        )
+    },
+)
+
 # -- webhooks ---------------------------------------------------
 
 WEBHOOK_DELIVERIES = counter(

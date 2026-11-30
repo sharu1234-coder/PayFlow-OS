@@ -675,6 +675,45 @@ GET /api/v1/merchant/refunds/{refund_id}
 A refund belonging to another account answers `404`, not `403`.
 A refusal does not confirm that an identifier exists.
 
+### Apply verified provider events (synchronize)
+
+```http
+POST /api/v1/merchant/refunds/{refund_id}/synchronize
+Authorization: Bearer pf_sk_sbx_<id>_<secret>
+```
+
+Requires `payments.read` — the same scope [reading a
+refund](#read-a-refund) does, because this asks the platform to
+*look*, not to request anything. The authority for any state
+change is a durable, previously verified provider delivery, never
+the caller: this is the refund-side counterpart of
+`POST .../payment-attempts/{id}/synchronize`, for the one case a
+synchronous response cannot cover — a refund the provider accepted
+as `pending` and settled afterwards.
+
+`200 OK`:
+
+```json
+{
+  "id": "0f1a...",
+  "status": "succeeded",
+  "provider_refund_id": "sim_ref_<32 hex>",
+  "events_applied": 1
+}
+```
+
+`events_applied: 0` means nothing new had arrived, not that the
+call failed — most calls on a refund that is still genuinely
+pending will look like this. Calling it twice in a row for the
+same event is always safe: the second call finds the refund
+already in the reported state and does nothing a second time.
+
+If a verified event contradicts the refund's own recorded state —
+a `failed` delivery arriving after an earlier, different delivery
+already settled it `succeeded` — this answers `409
+refund_event_conflict` and changes nothing. That needs a look, not
+a retry.
+
 ### Partial refunds, and the balance
 
 You may refund a payment many times. The platform holds one
@@ -759,6 +798,7 @@ refunded twice.
 | `refund_requires_reconciliation` | 409 | This key's refund outcome is unknown and held; it will be reconciled |
 | `refund_unresolved` | 503 | This refund's outcome is unknown and held |
 | `refund_not_found` | 404 | No such refund in this account |
+| `refund_event_conflict` | 409 | A verified provider event conflicts with this refund's recorded state |
 | `reason_not_recognised` | 422 | `reason` is not one of the six documented values |
 | `rate_limited` | 429 | Too many refund requests. See `Retry-After` |
 | `unavailable` | 503 | Refunds are switched off, or no active provider |
