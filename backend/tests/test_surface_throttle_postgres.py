@@ -56,9 +56,15 @@ from app.payments.surface_rate_policy import (
     SCOPE_CHECKOUT_REQUEST_SESSION,
     SCOPE_CHECKOUT_SOURCE,
     SCOPE_CHECKOUT_UNRESOLVED,
+    SCOPE_MERCHANT_READ_ACTOR,
+    SCOPE_MERCHANT_READ_ORG,
     SCOPE_ORDER_ACTOR,
     SCOPE_ORDER_DENIED,
     SCOPE_ORDER_ORG,
+    SCOPE_REGISTER_SOURCE,
+    SCOPE_RESEND_VERIFICATION_SOURCE,
+    SCOPE_VERIFY_EMAIL_SOURCE,
+    SOURCE_SCOPES,
     TENANT_SCOPES,
 )
 from app.services import source_throttle_store
@@ -68,9 +74,16 @@ from app.services.surface_throttle import (
     enforce_checkout_create_limits,
     enforce_checkout_request_limit,
     enforce_checkout_source_limit,
+    enforce_merchant_read_limits,
     enforce_order_create_limits,
+    enforce_register_source_limit,
+    enforce_resend_verification_source_limit,
+    enforce_verify_email_source_limit,
     record_checkout_unresolved,
     record_order_denial,
+    register_source_fingerprint,
+    resend_verification_source_fingerprint,
+    verify_email_source_fingerprint,
 )
 from tests import _lab_target as lab
 
@@ -198,16 +211,15 @@ class Limits:
 
     order_rate_limit_enabled = True
     checkout_rate_limit_enabled = True
+    identity_rate_limit_enabled = True
+    merchant_read_rate_limit_enabled = True
 
     def __init__(self, **ceilings):
         for scope in TENANT_SCOPES:
             setattr(self, f"{scope}_rate_window_seconds", 60)
             setattr(self, f"{scope}_rate_ceiling", 10_000)
 
-        for scope in (
-            SCOPE_CHECKOUT_SOURCE,
-            SCOPE_CHECKOUT_UNRESOLVED,
-        ):
+        for scope in SOURCE_SCOPES:
             setattr(self, f"{scope}_rate_window_seconds", 60)
             setattr(self, f"{scope}_rate_ceiling", 10_000)
 
@@ -1133,4 +1145,322 @@ def test_each_surface_has_its_own_switch(
                 actor_subject="pf-sk-sbx-4444444444444444",
                 order_id=order_id,
                 settings=checkout_limits,
+            )
+
+
+# ---------------------------------------------------------------
+# F. Phase 7G.21: pre-session identity endpoints (source tier)
+# ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "enforce,fingerprint_fn,scope",
+    [
+        (
+            enforce_register_source_limit,
+            register_source_fingerprint,
+            SCOPE_REGISTER_SOURCE,
+        ),
+        (
+            enforce_verify_email_source_limit,
+            verify_email_source_fingerprint,
+            SCOPE_VERIFY_EMAIL_SOURCE,
+        ),
+        (
+            enforce_resend_verification_source_limit,
+            resend_verification_source_fingerprint,
+            SCOPE_RESEND_VERIFICATION_SOURCE,
+        ),
+    ],
+)
+def test_each_identity_scope_admits_exactly_its_ceiling(
+    runtime_engine, owner_engine, enforce, fingerprint_fn, scope
+):
+    """A ceiling of two permits two, not one and not three.
+
+    Each of the three identity scopes is proven independently:
+    they write to the same tenant-less table and share the same
+    engine as the checkout source tier, but each has its own
+    bucket and must not interfere with the other two.
+
+    Cleanup runs as the owner, not the runtime: DELETE withheld
+    from the runtime role is the whole point of this table's
+    privilege design (section A above), so the runtime engine
+    cannot clear the bucket it just filled, only the connection
+    that created it can.
+    """
+
+    address = f"198.51.100.{hash(scope) % 250 + 1}"
+    fingerprint = fingerprint_fn(address, environment="production")
+    limits = Limits()
+    setattr(limits, f"{scope}_rate_ceiling", 2)
+
+    try:
+        with Session(runtime_engine) as session:
+            enforce(session, fingerprint=fingerprint, settings=limits)
+            enforce(session, fingerprint=fingerprint, settings=limits)
+
+            with pytest.raises(RequestRateLimited) as raised:
+                enforce(
+                    session, fingerprint=fingerprint, settings=limits
+                )
+
+        assert raised.value.scope == scope
+    finally:
+        with owner_engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    f"DELETE FROM {SOURCE_TABLE} "
+                    "WHERE fingerprint = :value"
+                ),
+                {"value": fingerprint},
+            )
+
+
+def test_the_three_identity_scopes_do_not_share_a_bucket(
+    runtime_engine, owner_engine,
+):
+    """One address, three separate buckets.
+
+    If registering, verifying and resending shared one counter, an
+    integration test suite that does all three for one address
+    would throttle itself on the third call regardless of any
+    real abuse.
+    """
+
+    address = "198.51.100.200"
+    limits = Limits()
+
+    for scope in (
+        SCOPE_REGISTER_SOURCE,
+        SCOPE_VERIFY_EMAIL_SOURCE,
+        SCOPE_RESEND_VERIFICATION_SOURCE,
+    ):
+        setattr(limits, f"{scope}_rate_ceiling", 1)
+
+    fingerprints = []
+
+    try:
+        with Session(runtime_engine) as session:
+            for enforce, fingerprint_fn in (
+                (
+                    enforce_register_source_limit,
+                    register_source_fingerprint,
+                ),
+                (
+                    enforce_verify_email_source_limit,
+                    verify_email_source_fingerprint,
+                ),
+                (
+                    enforce_resend_verification_source_limit,
+                    resend_verification_source_fingerprint,
+                ),
+            ):
+                fingerprint = fingerprint_fn(
+                    address, environment="production"
+                )
+                fingerprints.append(fingerprint)
+
+                # Each is its own first request against its own
+                # ceiling of one: none may already be exhausted by
+                # one of the other two.
+                enforce(
+                    session,
+                    fingerprint=fingerprint,
+                    settings=limits,
+                )
+    finally:
+        with owner_engine.begin() as connection:
+            for fingerprint in fingerprints:
+                connection.execute(
+                    sa.text(
+                        f"DELETE FROM {SOURCE_TABLE} "
+                        "WHERE fingerprint = :value"
+                    ),
+                    {"value": fingerprint},
+                )
+
+
+def test_identity_source_switch_is_independent_of_checkout(
+    runtime_engine, owner_engine, fingerprint
+):
+    """Turning off the identity switch does not disable checkout."""
+
+    class IdentityOff(Limits):
+        identity_rate_limit_enabled = False
+
+    limits = IdentityOff(register_source=1)
+    address = "198.51.100.201"
+    identity_fingerprint = register_source_fingerprint(
+        address, environment="production"
+    )
+
+    try:
+        with Session(runtime_engine) as session:
+            for _ in range(3):
+                # Off means unmetered: never refused, however many
+                # times it is called.
+                enforce_register_source_limit(
+                    session,
+                    fingerprint=identity_fingerprint,
+                    settings=limits,
+                )
+
+        with runtime_engine.connect() as connection:
+            rows = _count(
+                connection,
+                SOURCE_TABLE,
+                fingerprint=identity_fingerprint,
+            )
+
+        assert rows == 0
+
+        # The checkout source switch is independent and still on.
+        with Session(runtime_engine) as session:
+            enforce_checkout_source_limit(
+                session, fingerprint=fingerprint, settings=limits
+            )
+    finally:
+        with owner_engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    f"DELETE FROM {SOURCE_TABLE} "
+                    "WHERE fingerprint = :value"
+                ),
+                {"value": identity_fingerprint},
+            )
+
+
+# ---------------------------------------------------------------
+# G. Phase 7G.21: the merchant API's remaining reads (tenant tier)
+# ---------------------------------------------------------------
+
+
+def test_merchant_read_admits_exactly_its_ceiling(
+    runtime_engine, owner_engine, tenants
+):
+    limits = Limits(merchant_read_org=2)
+
+    with Session(runtime_engine) as session:
+        for _ in range(2):
+            enforce_merchant_read_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject="pf-sk-sbx-dddddddddddddddd",
+                settings=limits,
+            )
+
+        with pytest.raises(RequestRateLimited) as raised:
+            enforce_merchant_read_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject="pf-sk-sbx-dddddddddddddddd",
+                settings=limits,
+            )
+
+    assert raised.value.scope == SCOPE_MERCHANT_READ_ORG
+
+    with owner_engine.connect() as connection:
+        rows = _count(
+            connection,
+            TENANT_TABLE,
+            scope=SCOPE_MERCHANT_READ_ORG,
+            subject=str(tenants[0]).lower(),
+        )
+
+    assert rows == 3
+
+
+def test_merchant_read_actor_ceiling_is_independent_of_org(
+    runtime_engine, tenants
+):
+    """The unit of compromise is a credential, not the account."""
+
+    limits = Limits(merchant_read_actor=1)
+
+    with Session(runtime_engine) as session:
+        enforce_merchant_read_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject="pf-sk-sbx-eeeeeeeeeeeeeeee",
+            settings=limits,
+        )
+
+        with pytest.raises(RequestRateLimited) as raised:
+            enforce_merchant_read_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject="pf-sk-sbx-eeeeeeeeeeeeeeee",
+                settings=limits,
+            )
+
+    assert raised.value.scope == SCOPE_MERCHANT_READ_ACTOR
+
+
+def test_one_tenant_cannot_fill_anothers_merchant_read_bucket(
+    runtime_engine, tenants
+):
+    limits = Limits(merchant_read_org=1)
+
+    with Session(runtime_engine) as session:
+        enforce_merchant_read_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject="pf-sk-sbx-ffffffffffffffff",
+            settings=limits,
+        )
+
+        # The second tenant's own bucket is untouched.
+        enforce_merchant_read_limits(
+            session,
+            organization_id=tenants[1],
+            actor_subject="pf-sk-sbx-0000000000000000",
+            settings=limits,
+        )
+
+
+def test_merchant_read_switch_is_independent_of_order(
+    runtime_engine, owner_engine, tenants
+):
+    class ReadOff(Limits):
+        merchant_read_rate_limit_enabled = False
+
+    limits = ReadOff(merchant_read_org=1)
+
+    with Session(runtime_engine) as session:
+        for _ in range(3):
+            enforce_merchant_read_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject="pf-sk-sbx-9999999999999999",
+                settings=limits,
+            )
+
+    with owner_engine.connect() as connection:
+        rows = _count(
+            connection,
+            TENANT_TABLE,
+            scope=SCOPE_MERCHANT_READ_ORG,
+            subject=str(tenants[0]).lower(),
+        )
+
+    assert rows == 0
+
+    # The order switch is independent and still on.
+    order_limits = ReadOff(order_org=1)
+
+    with Session(runtime_engine) as session:
+        enforce_order_create_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject="pf-sk-sbx-9999999999999999",
+            settings=order_limits,
+        )
+
+        with pytest.raises(RequestRateLimited):
+            enforce_order_create_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject="pf-sk-sbx-9999999999999999",
+                settings=order_limits,
             )

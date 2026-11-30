@@ -242,6 +242,31 @@ def test_missing_token_is_rejected(verification_client):
     assert response.status_code == 422
 
 
+def test_verification_source_limit_blocks_token_spraying(
+    verification_client,
+):
+    """Phase 7G.21. Twenty submissions from one address, then stop.
+
+    Each token below is unknown and would answer 400 on its own
+    (``test_unknown_token_is_rejected``); the point here is the
+    twenty-first, which the source tier refuses before the token
+    is even looked up. The real configured ceiling, not a test
+    double.
+    """
+
+    client, _ = verification_client
+
+    for _ in range(20):
+        response = verify(client, generate_secure_token())
+
+        assert response.status_code == 400
+
+    throttled = verify(client, generate_secure_token())
+
+    assert throttled.status_code == 429
+    assert "Retry-After" in throttled.headers
+
+
 def test_verification_disabled_outside_development(
     verification_client,
     monkeypatch,

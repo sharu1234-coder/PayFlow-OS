@@ -265,6 +265,40 @@ def test_invalid_email_is_rejected(sandbox):
     assert response.status_code == 422
 
 
+def test_resend_source_limit_blocks_spreading_across_targets(
+    sandbox,
+):
+    """Phase 7G.21. One address, many target emails.
+
+    The existing per-account cooldown
+    (``test_immediate_resend_is_rate_limited``) cannot see this:
+    each call below names a different, never-before-seen email,
+    so no per-account rule has anything to refuse. Only the new
+    per-source tier sees the pattern and stops it, at the real
+    configured ceiling of five per ten minutes.
+    """
+
+    client, connection, sender = sandbox
+
+    for _ in range(5):
+        _, email = make_user(connection)
+
+        response = resend(client, email)
+
+        assert response.status_code == 202
+
+    throttled = resend(
+        client, f"spread-{uuid.uuid4().hex}@example.com"
+    )
+
+    assert throttled.status_code == 429
+    assert "Retry-After" in throttled.headers
+
+    # Five distinct, real accounts, each actually sent to -- and
+    # no sixth: the guard ran before the sixth request's lookup.
+    assert len(sender.sent) == 5
+
+
 def test_resend_disabled_in_production(sandbox, monkeypatch):
     client, _, sender = sandbox
 

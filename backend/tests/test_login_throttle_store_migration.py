@@ -65,6 +65,12 @@ RENAME_MIGRATION_PATH = (
     VERSIONS / "c9f1d38e7b42_rename_source_throttle.py"
 )
 
+# Phase 7G.21 widened the scope CHECK again, for three pre-session
+# identity endpoints. This is the authority for the current set.
+WIDEN_MIGRATION_PATH = (
+    VERSIONS / "a8f3e61c9d52_widen_source_throttle_identity_scopes.py"
+)
+
 
 def load_migration(path: pathlib.Path = MIGRATION_PATH):
     spec = importlib.util.spec_from_file_location(
@@ -80,6 +86,7 @@ def load_migration(path: pathlib.Path = MIGRATION_PATH):
 
 migration = load_migration()
 rename_migration = load_migration(RENAME_MIGRATION_PATH)
+widen_migration = load_migration(WIDEN_MIGRATION_PATH)
 
 
 def compiled(statement) -> str:
@@ -501,12 +508,15 @@ def test_scope_namespace_is_closed_and_matches_the_migration():
     Phase 7G.19 changed the shape of this check, not its point.
     This table stopped being login-only: it now also holds the
     hosted checkout's pre-resolution counters, which have no
-    tenant and so cannot live in the tenant-scoped table.
+    tenant and so cannot live in the tenant-scoped table. Phase
+    7G.21 widened it again for three pre-session identity
+    endpoints with the same property.
 
     So the login scopes are a strict SUBSET of what the table
     admits, and the table's set is pinned against the migration
-    that widened it. The historical migration below still names
-    exactly two and is not rewritten.
+    that most recently widened it. Both historical migrations
+    below still name exactly what they always named and are not
+    rewritten.
     """
 
     assert SCOPES == (
@@ -514,8 +524,26 @@ def test_scope_namespace_is_closed_and_matches_the_migration():
         "checkout_unresolved",
         "login_identifier",
         "login_source",
+        "register_source",
+        "resend_verification_source",
+        "verify_email_source",
     )
-    assert SCOPES == rename_migration.NEW_SCOPES
+    assert SCOPES == widen_migration.NEW_SCOPES
+
+    # Phase 7G.19's own widening still names exactly what it did;
+    # Phase 7G.21's delta over it is exactly the three it added.
+    assert rename_migration.NEW_SCOPES == (
+        "checkout_source",
+        "checkout_unresolved",
+        "login_identifier",
+        "login_source",
+    )
+    assert set(SCOPES) - set(rename_migration.NEW_SCOPES) == {
+        "register_source",
+        "resend_verification_source",
+        "verify_email_source",
+    }
+    assert rename_migration.NEW_SCOPES == widen_migration.PREVIOUS_SCOPES
 
     # Every login scope is still one the table admits.
     assert {IDENTIFIER_SCOPE, SOURCE_SCOPE} <= set(SCOPES)

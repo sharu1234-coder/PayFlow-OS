@@ -68,12 +68,19 @@ __all__ = [
     "SCOPE_CHECKOUT_UNRESOLVED",
     "SCOPE_LOGIN_IDENTIFIER",
     "SCOPE_LOGIN_SOURCE",
+    "SCOPE_REGISTER_SOURCE",
+    "SCOPE_VERIFY_EMAIL_SOURCE",
+    "SCOPE_RESEND_VERIFICATION_SOURCE",
+    "SCOPE_MERCHANT_READ_ORG",
+    "SCOPE_MERCHANT_READ_ACTOR",
     "REFUND_SCOPES",
     "ORDER_SCOPES",
     "CHECKOUT_CREATE_SCOPES",
     "CHECKOUT_REQUEST_SCOPES",
     "CHECKOUT_SOURCE_SCOPES",
     "LOGIN_SCOPES",
+    "IDENTITY_SOURCE_SCOPES",
+    "MERCHANT_READ_SCOPES",
     "TENANT_SCOPES",
     "SOURCE_SCOPES",
     "ALL_SCOPES",
@@ -150,6 +157,58 @@ SCOPE_LOGIN_SOURCE = "login_source"
 
 
 # ---------------------------------------------------------------
+# Pre-session identity endpoints, Phase 7G.21
+# ---------------------------------------------------------------
+#
+# Registration, email verification and verification-resend have
+# no tenant and, unlike login, no existing account to key a
+# second tier on -- registration creates the account the request
+# names, and a verification token is 32-256 CSPRNG characters, so
+# a per-token tier would bound nothing a per-source tier does not
+# already bound more cheaply. Each is therefore one tenant-less,
+# per-address tier only, the same shape as the checkout source
+# tier it reuses the engine of.
+
+#: Account creation, per client address.
+SCOPE_REGISTER_SOURCE = "register_source"
+
+#: Verification-token submission, per client address. Bounds
+#: request cost, not token secrecy -- see the scope's own default
+#: in ``surface_rate_policy`` for why guessing is not the threat.
+SCOPE_VERIFY_EMAIL_SOURCE = "verify_email_source"
+
+#: Verification-resend requests, per client address. Complements
+#: ``prepare_verification_resend``'s own per-account cooldown and
+#: daily cap, which this source tier does not replace: an
+#: attacker spreading resend requests across many target emails
+#: from one address is bounded here; one target email is bounded
+#: there.
+SCOPE_RESEND_VERIFICATION_SOURCE = "resend_verification_source"
+
+
+# ---------------------------------------------------------------
+# Merchant API reads, Phase 7G.21
+# ---------------------------------------------------------------
+#
+# GET /account, GET /payment-orders/{id}, GET /payments/{id},
+# GET /checkout-sessions/{id}, GET /refunds/{id} and POST
+# /refunds/{id}/synchronize were the last of the merchant API
+# left with no limiter at all. One shared pair of scopes across
+# all six, not one pair per route: the threat these close is
+# aggregate read cost and enumeration pressure, which is the same
+# shape regardless of which of the six a caller is hitting, and a
+# caller moving between them must not be able to multiply its
+# effective ceiling by spreading calls across routes.
+
+#: A whole tenant, across every covered read route.
+SCOPE_MERCHANT_READ_ORG = "merchant_read_org"
+
+#: One credential. Tighter than the organization, the same
+#: reasoning every other actor-scoped bucket in this module uses.
+SCOPE_MERCHANT_READ_ACTOR = "merchant_read_actor"
+
+
+# ---------------------------------------------------------------
 # Groups
 # ---------------------------------------------------------------
 
@@ -188,6 +247,20 @@ LOGIN_SCOPES = tuple(
     sorted((SCOPE_LOGIN_IDENTIFIER, SCOPE_LOGIN_SOURCE))
 )
 
+IDENTITY_SOURCE_SCOPES = tuple(
+    sorted(
+        (
+            SCOPE_REGISTER_SOURCE,
+            SCOPE_VERIFY_EMAIL_SOURCE,
+            SCOPE_RESEND_VERIFICATION_SOURCE,
+        )
+    )
+)
+
+MERCHANT_READ_SCOPES = tuple(
+    sorted((SCOPE_MERCHANT_READ_ORG, SCOPE_MERCHANT_READ_ACTOR))
+)
+
 
 #: Every scope ``payflow.request_throttle_attempts`` admits.
 TENANT_SCOPES = tuple(
@@ -196,11 +269,18 @@ TENANT_SCOPES = tuple(
         + ORDER_SCOPES
         + CHECKOUT_CREATE_SCOPES
         + CHECKOUT_REQUEST_SCOPES
+        + MERCHANT_READ_SCOPES
     )
 )
 
 #: Every scope ``payflow.source_throttle_attempts`` admits.
-SOURCE_SCOPES = tuple(sorted(LOGIN_SCOPES + CHECKOUT_SOURCE_SCOPES))
+SOURCE_SCOPES = tuple(
+    sorted(
+        LOGIN_SCOPES
+        + CHECKOUT_SOURCE_SCOPES
+        + IDENTITY_SOURCE_SCOPES
+    )
+)
 
 #: Everything a ``RateLimitRule`` may name. Deliberately the
 #: union of both tables: a rule is arithmetic and does not care

@@ -119,11 +119,18 @@ __all__ = [
     "SCOPE_CHECKOUT_REQUEST_SESSION",
     "SCOPE_CHECKOUT_SOURCE",
     "SCOPE_CHECKOUT_UNRESOLVED",
+    "SCOPE_REGISTER_SOURCE",
+    "SCOPE_VERIFY_EMAIL_SOURCE",
+    "SCOPE_RESEND_VERIFICATION_SOURCE",
+    "SCOPE_MERCHANT_READ_ORG",
+    "SCOPE_MERCHANT_READ_ACTOR",
     # Groups.
     "ORDER_SCOPES",
     "CHECKOUT_CREATE_SCOPES",
     "CHECKOUT_REQUEST_SCOPES",
     "CHECKOUT_SOURCE_SCOPES",
+    "IDENTITY_SOURCE_SCOPES",
+    "MERCHANT_READ_SCOPES",
     "TENANT_SCOPES",
     "SOURCE_SCOPES",
     "DEFAULTS_BY_SCOPE",
@@ -163,10 +170,21 @@ SCOPE_CHECKOUT_UNRESOLVED = rate_scopes.SCOPE_CHECKOUT_UNRESOLVED
 SCOPE_LOGIN_IDENTIFIER = rate_scopes.SCOPE_LOGIN_IDENTIFIER
 SCOPE_LOGIN_SOURCE = rate_scopes.SCOPE_LOGIN_SOURCE
 
+SCOPE_REGISTER_SOURCE = rate_scopes.SCOPE_REGISTER_SOURCE
+SCOPE_VERIFY_EMAIL_SOURCE = rate_scopes.SCOPE_VERIFY_EMAIL_SOURCE
+SCOPE_RESEND_VERIFICATION_SOURCE = (
+    rate_scopes.SCOPE_RESEND_VERIFICATION_SOURCE
+)
+
+SCOPE_MERCHANT_READ_ORG = rate_scopes.SCOPE_MERCHANT_READ_ORG
+SCOPE_MERCHANT_READ_ACTOR = rate_scopes.SCOPE_MERCHANT_READ_ACTOR
+
 ORDER_SCOPES = rate_scopes.ORDER_SCOPES
 CHECKOUT_CREATE_SCOPES = rate_scopes.CHECKOUT_CREATE_SCOPES
 CHECKOUT_REQUEST_SCOPES = rate_scopes.CHECKOUT_REQUEST_SCOPES
 CHECKOUT_SOURCE_SCOPES = rate_scopes.CHECKOUT_SOURCE_SCOPES
+IDENTITY_SOURCE_SCOPES = rate_scopes.IDENTITY_SOURCE_SCOPES
+MERCHANT_READ_SCOPES = rate_scopes.MERCHANT_READ_SCOPES
 
 TENANT_SCOPES = rate_scopes.TENANT_SCOPES
 SOURCE_SCOPES = rate_scopes.SOURCE_SCOPES
@@ -212,6 +230,41 @@ _DEFAULTS = MappingProxyType(
         # not a credible path to a valid token. Claiming
         # otherwise would be security theatre.
         SCOPE_CHECKOUT_UNRESOLVED: (300, 30),
+        # Phase 7G.21, gap G29. Pre-session identity endpoints.
+        # No external anchor for any of the three: no provider in
+        # this project's research covers account creation or
+        # verification endpoints, so these are PayFlow's own
+        # configurable initial defaults, the same footing the
+        # refund ceilings started on in Phase 7G.18.
+        #
+        # Sized generously for the same NAT/shared-address reason
+        # the checkout source ceiling is: an office or a carrier
+        # gateway puts many real registrants behind one address.
+        SCOPE_REGISTER_SOURCE: (600, 10),
+        # Bounds request cost, not token secrecy -- a verification
+        # token is 32-256 characters and only consumed once
+        # correctly, so guessing it is not the threat a tighter
+        # ceiling here would address.
+        SCOPE_VERIFY_EMAIL_SOURCE: (600, 20),
+        # Tighter, because this one triggers an outbound email per
+        # admitted request. Complements, and does not replace,
+        # `prepare_verification_resend`'s own per-account cooldown
+        # and daily cap: this bounds one address spraying resend
+        # requests across many target emails, which a per-account
+        # limit cannot see.
+        SCOPE_RESEND_VERIFICATION_SOURCE: (600, 5),
+        # The last of the merchant API's own routes with no
+        # limiter: five GETs plus the refund-synchronize POST,
+        # sharing one pair so moving between routes cannot
+        # multiply a caller's effective ceiling. Generous relative
+        # to the mutation ceilings above, because polling an
+        # order or a payment for a status change is the normal
+        # integration pattern this must not break. No external
+        # anchor -- PayFlow's own configurable default, the same
+        # footing every ceiling without one of Cashfree's starts
+        # on.
+        SCOPE_MERCHANT_READ_ORG: (60, 300),
+        SCOPE_MERCHANT_READ_ACTOR: (60, 150),
     }
 )
 

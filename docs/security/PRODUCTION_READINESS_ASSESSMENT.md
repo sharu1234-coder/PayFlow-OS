@@ -968,6 +968,53 @@ merchant surface" because it remains true:**
 - **`POST /auth/register` and `POST /auth/verify-email`.** No
   throttle of any kind, and registration sends an outbound email.
 
+**NARROWED FURTHER STILL, by Phase 7G.21.** Two of the items named
+above are now covered.
+
+The merchant API's remaining unauthenticated-ceiling routes —
+`GET /account`, `GET /payment-orders/{id}`, `GET /payments/{id}`,
+`GET /checkout-sessions/{id}`, `GET /refunds/{id}`, and
+`POST /refunds/{id}/synchronize` (added in Phase 7G.20) — now share
+one pair of tenant-scoped buckets (`merchant_read_org`,
+`merchant_read_actor`) in `request_throttle_attempts`, reusing
+`_enforce_tenant_scoped` unchanged. One pair across all six rather
+than one per route, deliberately: the risk is aggregate read cost
+and enumeration pressure across the surface, not any one route, so
+a caller moving between routes must not multiply its effective
+ceiling.
+
+`POST /auth/register` and `POST /auth/verify-email` now carry a
+per-client-address bucket each in `source_throttle_attempts`
+(`register_source`, `verify_email_source`), reusing
+`_enforce_source_scoped` — the same engine the hosted checkout's
+source tier already uses. `POST /auth/resend-verification`, not
+named in the 7G.19 list but found to be equally unthrottled on
+inspection, got a third (`resend_verification_source`), tighter
+than the other two because it sends an outbound email per admitted
+request; it complements rather than replaces
+`prepare_verification_resend`'s own existing per-account cooldown
+and daily cap, which cannot see one address spreading requests
+across many target emails. See
+`PHASE_7G_21_IMPLEMENTATION_REPORT.md`.
+
+**What is STILL not covered, and G29's title still says "any
+merchant surface" because it remains true:**
+
+- **The dashboard.** Session-authenticated and still unlimited, for
+  the same product-surface reasoning Phase 7G.19 recorded.
+- **Global cross-tenant burst protection.** Still not implemented,
+  for the same reason recorded in Phase 7G.18 and reaffirmed in
+  7G.19 and 7G.21: it needs state outside the tenant policy, a
+  shared store, a new dependency, declined again each phase.
+- **Carding and card-cracking the hosted checkout as an oracle.**
+  Unchanged from Phase 7G.19's own description; rate limiting does
+  not address it and this phase does not claim it does.
+- **`/health/*`.** Unauthenticated and unlimited. Deliberately not
+  closed this phase: a liveness/readiness probe that throttled
+  itself would convert a database outage into an orchestrator
+  killing every instance, the opposite of what Phase 7G.11 built
+  these routes to avoid.
+
 #### G30. The hosted checkout shares an origin with the dashboard — NOT IMPLEMENTED
 
 **Added 2026-11-28 (Phase 7G.16).** `/checkout/{token}` and

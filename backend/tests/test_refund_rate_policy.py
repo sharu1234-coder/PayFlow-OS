@@ -89,6 +89,12 @@ def load_migration(filename: str = MIGRATION):
 migration = load_migration()
 rename_migration = load_migration(RENAME_MIGRATION)
 
+# Phase 7G.21 widened this CHECK again, for the merchant API's
+# remaining reads. The authority for the current set; the one
+# above is history and still names what it always named.
+WIDEN_MIGRATION = "b4d7f29a63e8_widen_request_throttle_read_scopes.py"
+widen_migration = load_migration(WIDEN_MIGRATION)
+
 
 def _observations(**counts):
     """Build a full observation set, defaulting to empty buckets.
@@ -397,8 +403,10 @@ def test_the_scope_vocabulary_is_identical_everywhere():
     # Every refund scope is one the table admits.
     assert set(SCOPES) <= set(TABLE_SCOPES)
 
-    # And the table admits exactly what its migration does.
-    assert TABLE_SCOPES == rename_migration.NEW_SCOPES
+    # And the table admits exactly what its most recent widening
+    # migration does.
+    assert TABLE_SCOPES == widen_migration.NEW_SCOPES
+    assert rename_migration.NEW_SCOPES == widen_migration.PREVIOUS_SCOPES
 
     # The historical migration still names only the four, and is
     # not rewritten.

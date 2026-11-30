@@ -82,6 +82,17 @@ def _load(filename: str):
 tenant_migration = _load("b7e4c9a21f58_rename_request_throttle.py")
 source_migration = _load("c9f1d38e7b42_rename_source_throttle.py")
 
+# Phase 7G.21 widened both CHECKs again, for the merchant API's
+# remaining reads and three pre-session identity endpoints. These
+# are the authority for the current, post-7G.21 sets; the two
+# above are history and still name what they always named.
+tenant_widen_migration = _load(
+    "b4d7f29a63e8_widen_request_throttle_read_scopes.py"
+)
+source_widen_migration = _load(
+    "a8f3e61c9d52_widen_source_throttle_identity_scopes.py"
+)
+
 
 # ---------------------------------------------------------------
 # A. The vocabularies, three ways
@@ -93,13 +104,34 @@ def test_the_tenant_vocabulary_agrees_three_ways():
 
     assert TENANT_SCOPES == rate_scopes.TENANT_SCOPES
     assert TENANT_SCOPES == TENANT_TABLE_SCOPES
-    assert TENANT_SCOPES == tenant_migration.NEW_SCOPES
+    assert TENANT_SCOPES == tenant_widen_migration.NEW_SCOPES
+
+    # Phase 7G.19's own widening still names exactly what it did;
+    # Phase 7G.21's delta over it is exactly the two it added.
+    assert set(TENANT_SCOPES) - set(tenant_migration.NEW_SCOPES) == {
+        "merchant_read_actor",
+        "merchant_read_org",
+    }
+    assert (
+        tenant_migration.NEW_SCOPES
+        == tenant_widen_migration.PREVIOUS_SCOPES
+    )
 
 
 def test_the_source_vocabulary_agrees_three_ways():
     assert SOURCE_SCOPES == rate_scopes.SOURCE_SCOPES
     assert SOURCE_SCOPES == SOURCE_TABLE_SCOPES
-    assert SOURCE_SCOPES == source_migration.NEW_SCOPES
+    assert SOURCE_SCOPES == source_widen_migration.NEW_SCOPES
+
+    assert set(SOURCE_SCOPES) - set(source_migration.NEW_SCOPES) == {
+        "register_source",
+        "resend_verification_source",
+        "verify_email_source",
+    }
+    assert (
+        source_migration.NEW_SCOPES
+        == source_widen_migration.PREVIOUS_SCOPES
+    )
 
 
 def test_the_tenant_vocabulary_is_spelled_out_once():
@@ -110,6 +142,8 @@ def test_the_tenant_vocabulary_is_spelled_out_once():
         "checkout_create_order",
         "checkout_create_org",
         "checkout_request_session",
+        "merchant_read_actor",
+        "merchant_read_org",
         "order_actor",
         "order_denied",
         "order_org",
@@ -126,6 +160,9 @@ def test_the_source_vocabulary_is_spelled_out_once():
         "checkout_unresolved",
         "login_identifier",
         "login_source",
+        "register_source",
+        "resend_verification_source",
+        "verify_email_source",
     )
 
 
@@ -267,7 +304,9 @@ def test_every_new_scope_has_a_default():
         SCOPE_CHECKOUT_REQUEST_SESSION,
         SCOPE_CHECKOUT_SOURCE,
         SCOPE_CHECKOUT_UNRESOLVED,
-    }
+    } | set(rate_scopes.IDENTITY_SOURCE_SCOPES) | set(
+        rate_scopes.MERCHANT_READ_SCOPES
+    )
 
     assert set(DEFAULTS_BY_SCOPE) == expected
 
@@ -513,3 +552,80 @@ def test_a_lock_key_refuses_an_empty_subject():
     for bad in ("", None, 7):
         with pytest.raises(ValueError):
             lock_key("order_org", bad)
+
+
+# ---------------------------------------------------------------
+# E. Phase 7G.21: the identity-source fingerprints
+# ---------------------------------------------------------------
+#
+# ``checkout_source_fingerprint`` already has this shape proven by
+# the Postgres suite's fixtures; these three are new domains, so
+# determinism and cross-domain separation are pinned offline,
+# where they need no database to check.
+
+
+from app.services.surface_throttle import (  # noqa: E402
+    checkout_source_fingerprint,
+    register_source_fingerprint,
+    resend_verification_source_fingerprint,
+    verify_email_source_fingerprint,
+)
+
+
+_IDENTITY_FINGERPRINT_FNS = (
+    register_source_fingerprint,
+    verify_email_source_fingerprint,
+    resend_verification_source_fingerprint,
+    checkout_source_fingerprint,
+)
+
+
+def test_each_identity_fingerprint_is_deterministic():
+    for fn in _IDENTITY_FINGERPRINT_FNS:
+        assert fn(
+            "203.0.113.5", environment="production"
+        ) == fn("203.0.113.5", environment="production")
+
+
+def test_each_identity_fingerprint_is_32_lowercase_hex():
+    for fn in _IDENTITY_FINGERPRINT_FNS:
+        value = fn("203.0.113.5", environment="production")
+
+        assert len(value) == 32
+        assert value == value.lower()
+        int(value, 16)  # raises if not hex
+
+
+def test_the_three_new_domains_do_not_collide_with_each_other():
+    """Domain separation prevents cross-correlating one address's
+    buckets across registration, verification and resend."""
+
+    address = "203.0.113.5"
+    values = {
+        fn(address, environment="production")
+        for fn in (
+            register_source_fingerprint,
+            verify_email_source_fingerprint,
+            resend_verification_source_fingerprint,
+        )
+    }
+
+    assert len(values) == 3
+
+
+def test_the_new_domains_do_not_collide_with_checkout():
+    address = "203.0.113.5"
+
+    checkout_value = checkout_source_fingerprint(
+        address, environment="production"
+    )
+
+    for fn in (
+        register_source_fingerprint,
+        verify_email_source_fingerprint,
+        resend_verification_source_fingerprint,
+    ):
+        assert (
+            fn(address, environment="production")
+            != checkout_value
+        )

@@ -106,6 +106,7 @@ from app.services.surface_throttle import (
     RequestRateLimited,
     RequestThrottleUnavailable,
     enforce_checkout_create_limits,
+    enforce_merchant_read_limits,
     enforce_order_create_limits,
     record_order_denial,
 )
@@ -292,6 +293,41 @@ def _fail(
         detail={"code": code, "message": CODES[code]},
         headers=headers,
     )
+
+
+def _guard_merchant_read(
+    db: Session, principal: MerchantApiPrincipal
+) -> None:
+    """Tier-one guard shared by every unthrottled merchant-API read.
+
+    One pair of buckets across all six routes it guards, so moving
+    between them cannot multiply a caller's effective ceiling. See
+    ``app/services/surface_throttle.py``.
+    """
+
+    try:
+        enforce_merchant_read_limits(
+            db,
+            organization_id=principal.organization_id,
+            actor_subject=principal.key_identifier,
+        )
+
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        raise _fail(
+            "rate_limited",
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            retry_after=limited.retry_after_seconds,
+        ) from None
+
+    except RequestThrottleUnavailable:
+        db.rollback()
+
+        raise _fail(
+            "unavailable",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+        ) from None
 
 
 def _record_order_denial(db, organization_id) -> None:
@@ -704,6 +740,8 @@ def read_account_api(
 
     _no_store(response)
 
+    _guard_merchant_read(db, principal)
+
     db.commit()
 
     return AccountResponse(
@@ -957,6 +995,8 @@ def read_order_api(
 
     _no_store(response)
 
+    _guard_merchant_read(db, principal)
+
     try:
         view = read_payment_order(
             db,
@@ -1037,6 +1077,8 @@ def read_payment_api(
     """
 
     _no_store(response)
+
+    _guard_merchant_read(db, principal)
 
     try:
         view = read_payment_attempt(
@@ -1377,6 +1419,8 @@ def read_checkout_api(
 
     _no_store(response)
 
+    _guard_merchant_read(db, principal)
+
     try:
         summary = read_checkout_session(
             db,
@@ -1637,6 +1681,8 @@ def read_refund_api(
 
     _no_store(response)
 
+    _guard_merchant_read(db, principal)
+
     # No `bind_tenant` here. A route binding a tenant context is
     # exactly what `test_only_the_approved_modules_bind_a_tenant
     # _context` exists to prevent: binding belongs to a service
@@ -1723,6 +1769,8 @@ def synchronize_refund_api(
     """
 
     _no_store(response)
+
+    _guard_merchant_read(db, principal)
 
     try:
         receipt = synchronize_refund(

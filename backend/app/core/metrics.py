@@ -625,6 +625,14 @@ SURFACE_THROTTLE = counter(
             # The hosted checkout, per client address, before
             # the token is resolved. Tenant-less.
             "checkout_source",
+            # Phase 7G.21. Pre-session identity endpoints, each
+            # per client address and tenant-less.
+            "register_source",
+            "verify_email_source",
+            "resend_verification_source",
+            # Phase 7G.21. The merchant API's remaining
+            # unlimited reads, shared across all of them.
+            "merchant_read",
         ),
         "decision": (
             # Admitted.

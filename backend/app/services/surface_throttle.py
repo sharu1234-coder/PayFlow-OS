@@ -1,8 +1,11 @@
-"""Rate limiting for order creation, checkout creation and the
-hosted checkout.
+"""Rate limiting for order creation, checkout creation, the
+hosted checkout, and pre-session identity endpoints.
 
 Phase 7G.19, extending gap G29's coverage beyond the refund
-endpoint.
+endpoint. Phase 7G.21 adds registration, email verification and
+verification-resend, reusing the tenant-less engine this module
+already built for the hosted checkout's source tier rather than
+adding a second one.
 
 The decisions are pure and live in
 ``app/payments/surface_rate_policy.py``, which in turn reuses the
@@ -122,9 +125,14 @@ from app.payments.surface_rate_policy import (
     SCOPE_CHECKOUT_REQUEST_SESSION,
     SCOPE_CHECKOUT_SOURCE,
     SCOPE_CHECKOUT_UNRESOLVED,
+    SCOPE_MERCHANT_READ_ACTOR,
+    SCOPE_MERCHANT_READ_ORG,
     SCOPE_ORDER_ACTOR,
     SCOPE_ORDER_DENIED,
     SCOPE_ORDER_ORG,
+    SCOPE_REGISTER_SOURCE,
+    SCOPE_RESEND_VERIFICATION_SOURCE,
+    SCOPE_VERIFY_EMAIL_SOURCE,
     TENANT_SCOPES,
     ScopeObservation,
     plan_rate_limit,
@@ -151,10 +159,17 @@ __all__ = [
     "checkout_source_fingerprint",
     "enforce_order_create_limits",
     "record_order_denial",
+    "enforce_merchant_read_limits",
     "enforce_checkout_create_limits",
     "enforce_checkout_request_limit",
     "enforce_checkout_source_limit",
     "record_checkout_unresolved",
+    "register_source_fingerprint",
+    "verify_email_source_fingerprint",
+    "resend_verification_source_fingerprint",
+    "enforce_register_source_limit",
+    "enforce_verify_email_source_limit",
+    "enforce_resend_verification_source_limit",
     "lock_key",
     "source_lock_key",
 ]
@@ -562,6 +577,64 @@ def record_order_denial(
 
 
 # ---------------------------------------------------------------
+# The merchant API's remaining reads, Phase 7G.21
+# ---------------------------------------------------------------
+
+SURFACE_MERCHANT_READ = "merchant_read"
+
+
+def enforce_merchant_read_limits(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    actor_subject: str,
+    settings=None,
+    now: datetime | None = None,
+) -> None:
+    """Admit one call to a merchant-API read route, or refuse it.
+
+    Shared by every route that was left with no limiter -- the
+    five GETs and the refund-synchronize POST -- as one pair of
+    buckets rather than one pair per route, so moving between
+    routes cannot multiply a caller's effective ceiling.
+
+    **Commits**, and therefore ends any tenant binding the caller
+    held. The caller must re-bind, or call a service that binds
+    for itself -- every route this guards already does, through
+    the read it performs afterwards.
+
+    Runs after authorization, for the same reason
+    :func:`enforce_order_create_limits` does: a limiter keyed on
+    an organization the caller has not proved it may act for
+    would itself be a tenant-isolation hole.
+    """
+
+    settings = settings if settings is not None else get_settings()
+
+    if not _enabled(settings, "merchant_read_rate_limit_enabled"):
+        _disabled(SURFACE_MERCHANT_READ)
+        return
+
+    _validate_subject(actor_subject, "actor_subject")
+
+    _enforce_tenant_scoped(
+        db,
+        surface=SURFACE_MERCHANT_READ,
+        organization_id=organization_id,
+        subjects={
+            SCOPE_MERCHANT_READ_ORG: str(organization_id).lower(),
+            SCOPE_MERCHANT_READ_ACTOR: actor_subject.lower(),
+        },
+        counted=(
+            SCOPE_MERCHANT_READ_ORG,
+            SCOPE_MERCHANT_READ_ACTOR,
+        ),
+        settings=settings,
+        now=now,
+    )
+
+
+# ---------------------------------------------------------------
 # Checkout-session creation
 # ---------------------------------------------------------------
 
@@ -815,6 +888,194 @@ def record_checkout_unresolved(
         db,
         surface=SURFACE_CHECKOUT_SOURCE,
         scope=SCOPE_CHECKOUT_UNRESOLVED,
+        fingerprint=fingerprint,
+        settings=settings,
+        now=now,
+    )
+
+
+# ---------------------------------------------------------------
+# Pre-session identity endpoints, tenant-less. Phase 7G.21.
+# ---------------------------------------------------------------
+#
+# Registration, email verification and verification-resend all
+# have no tenant and no existing identifier to key a second tier
+# on, so each gets exactly one tier here: the same tenant-less
+# engine the checkout source tier above already uses, with its
+# own domain-separated fingerprint so an address's bucket in one
+# of these three can never be correlated with its bucket in
+# another, or with its login or checkout buckets.
+
+SURFACE_REGISTER_SOURCE = "register_source"
+SURFACE_VERIFY_EMAIL_SOURCE = "verify_email_source"
+SURFACE_RESEND_VERIFICATION_SOURCE = "resend_verification_source"
+
+_REGISTER_DOMAIN = "payflow.register.source.v1:"
+_VERIFY_EMAIL_DOMAIN = "payflow.verify_email.source.v1:"
+_RESEND_VERIFICATION_DOMAIN = (
+    "payflow.resend_verification.source.v1:"
+)
+
+
+def _identity_fingerprint(
+    domain: str,
+    client_address: str | None,
+    *,
+    environment: str,
+) -> str:
+    normalized = normalize_client_address(
+        client_address,
+        environment=environment,
+    )
+
+    secret = (
+        get_settings().login_throttle_secret.get_secret_value()
+    )
+
+    if len(secret) < _MINIMUM_SECRET_CHARS:
+        raise RuntimeError("Login throttle secret is too short")
+
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        (domain + normalized).encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+
+    return digest[:16].hex()
+
+
+def register_source_fingerprint(
+    client_address: str | None,
+    *,
+    environment: str,
+) -> str:
+    """A keyed digest of the caller's address, for registration.
+
+    Raises :class:`ClientAddressUnavailable` when the address
+    cannot be determined; the caller decides what that means, the
+    same contract :func:`checkout_source_fingerprint` carries.
+    """
+
+    return _identity_fingerprint(
+        _REGISTER_DOMAIN, client_address, environment=environment
+    )
+
+
+def verify_email_source_fingerprint(
+    client_address: str | None,
+    *,
+    environment: str,
+) -> str:
+    """A keyed digest of the caller's address, for email verification."""
+
+    return _identity_fingerprint(
+        _VERIFY_EMAIL_DOMAIN,
+        client_address,
+        environment=environment,
+    )
+
+
+def resend_verification_source_fingerprint(
+    client_address: str | None,
+    *,
+    environment: str,
+) -> str:
+    """A keyed digest of the caller's address, for resend requests."""
+
+    return _identity_fingerprint(
+        _RESEND_VERIFICATION_DOMAIN,
+        client_address,
+        environment=environment,
+    )
+
+
+def enforce_register_source_limit(
+    db: Session,
+    *,
+    fingerprint: str,
+    settings=None,
+    now: datetime | None = None,
+) -> None:
+    """Admit one registration attempt from one address.
+
+    **Commits.** Must be called before any registration write, so
+    a throttled request never creates a user, an organization or
+    a membership row.
+    """
+
+    settings = settings if settings is not None else get_settings()
+
+    if not _enabled(settings, "identity_rate_limit_enabled"):
+        _disabled(SURFACE_REGISTER_SOURCE)
+        return
+
+    _enforce_source_scoped(
+        db,
+        surface=SURFACE_REGISTER_SOURCE,
+        scope=SCOPE_REGISTER_SOURCE,
+        fingerprint=fingerprint,
+        settings=settings,
+        now=now,
+    )
+
+
+def enforce_verify_email_source_limit(
+    db: Session,
+    *,
+    fingerprint: str,
+    settings=None,
+    now: datetime | None = None,
+) -> None:
+    """Admit one verification-token submission from one address.
+
+    **Commits.** Bounds request cost, not token secrecy: a
+    verification token is 32-256 characters and consumed once
+    correctly, so a tighter ceiling here would not address
+    guessing -- see the scope's own default for why.
+    """
+
+    settings = settings if settings is not None else get_settings()
+
+    if not _enabled(settings, "identity_rate_limit_enabled"):
+        _disabled(SURFACE_VERIFY_EMAIL_SOURCE)
+        return
+
+    _enforce_source_scoped(
+        db,
+        surface=SURFACE_VERIFY_EMAIL_SOURCE,
+        scope=SCOPE_VERIFY_EMAIL_SOURCE,
+        fingerprint=fingerprint,
+        settings=settings,
+        now=now,
+    )
+
+
+def enforce_resend_verification_source_limit(
+    db: Session,
+    *,
+    fingerprint: str,
+    settings=None,
+    now: datetime | None = None,
+) -> None:
+    """Admit one verification-resend request from one address.
+
+    **Commits.** Complements, and does not replace,
+    ``prepare_verification_resend``'s own per-account cooldown and
+    daily cap: this bounds one address spreading resend requests
+    across many target emails, which a per-account limit cannot
+    see.
+    """
+
+    settings = settings if settings is not None else get_settings()
+
+    if not _enabled(settings, "identity_rate_limit_enabled"):
+        _disabled(SURFACE_RESEND_VERIFICATION_SOURCE)
+        return
+
+    _enforce_source_scoped(
+        db,
+        surface=SURFACE_RESEND_VERIFICATION_SOURCE,
+        scope=SCOPE_RESEND_VERIFICATION_SOURCE,
         fingerprint=fingerprint,
         settings=settings,
         now=now,

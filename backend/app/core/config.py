@@ -100,6 +100,16 @@ class Settings(BaseSettings):
     order_rate_limit_enabled: bool = True
     checkout_rate_limit_enabled: bool = True
 
+    # Phase 7G.21, gap G29. Registration, email verification and
+    # verification-resend -- one switch for all three, since they
+    # are one pre-session identity surface sharing one engine.
+    identity_rate_limit_enabled: bool = True
+
+    # Phase 7G.21, gap G29. The merchant API's remaining reads.
+    # A separate switch from the one above: an incident on one
+    # surface must not require lifting protection from the other.
+    merchant_read_rate_limit_enabled: bool = True
+
     # Payment-order creation. Below Cashfree's published 200 per
     # minute for "Create Order"
     # (https://www.cashfree.com/docs/api-reference/payments/rate-limits.md
@@ -163,6 +173,36 @@ class Settings(BaseSettings):
     # token.
     checkout_unresolved_rate_window_seconds: int = 300
     checkout_unresolved_rate_ceiling: int = 30
+
+    # Phase 7G.21, gap G29. Account creation, per client address.
+    # No external anchor; PayFlow's own configurable default.
+    register_source_rate_window_seconds: int = 600
+    register_source_rate_ceiling: int = 10
+
+    # Verification-token submission, per client address. Bounds
+    # request cost, not token secrecy -- the token itself is
+    # 32-256 CSPRNG characters.
+    verify_email_source_rate_window_seconds: int = 600
+    verify_email_source_rate_ceiling: int = 20
+
+    # Verification-resend, per client address. Tighter than the
+    # other two because it sends an outbound email per admitted
+    # request. Complements rather than replaces
+    # `prepare_verification_resend`'s own per-account cooldown
+    # and daily cap.
+    resend_verification_source_rate_window_seconds: int = 600
+    resend_verification_source_rate_ceiling: int = 5
+
+    # Phase 7G.21, gap G29. The merchant API's remaining
+    # unlimited routes: five GETs and the refund-synchronize
+    # POST, sharing one pair of buckets. Generous relative to the
+    # mutation ceilings above -- polling for a status change is
+    # the normal integration pattern this must not break.
+    merchant_read_org_rate_window_seconds: int = 60
+    merchant_read_org_rate_ceiling: int = 300
+
+    merchant_read_actor_rate_window_seconds: int = 60
+    merchant_read_actor_rate_ceiling: int = 150
 
     # Provider credential encryption keys and the webhook
     # verifier's database URLs are deliberately NOT declared

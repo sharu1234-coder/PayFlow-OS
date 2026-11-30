@@ -1174,6 +1174,114 @@ def test_an_unauthenticated_read_is_refused(client):
     assert response.status_code == 401, response.text
 
 
+def test_the_read_source_limit_fires_before_the_lookup(
+    client, migrator_engine
+):
+    """Phase 7G.21. The real configured actor ceiling, not a double.
+
+    A dedicated tenant and key, never touched by any other test:
+    both the organization and the actor ceilings are shared
+    buckets, and ``tenants.primary`` and ``keys.full`` are used
+    throughout this file, so reusing either would make the count
+    depend on what every other test already did with them.
+
+    Every one of the 150 requests below names a different,
+    nonexistent refund and would answer 404 on its own
+    (``test_an_unknown_refund_identifier_is_not_found``). The
+    151st proves the shared merchant-read tier refuses before the
+    lookup ever runs, for any of the six routes it guards -- this
+    one stands in for all of them, which the service-level suite
+    (``test_surface_throttle_postgres.py``) already proves
+    individually.
+    """
+
+    with migrator_engine.begin() as connection:
+        tenant = _insert_tenant(connection, name="read-limit")
+
+    try:
+        dedicated_key = _issue_key(
+            client, tenant, scopes=("payments.read",)
+        )
+
+        for _ in range(150):
+            response = client.get(
+                f"{API}/refunds/{uuid.uuid4()}",
+                headers=_auth(dedicated_key),
+            )
+
+            assert response.status_code == 404, response.text
+
+        throttled = client.get(
+            f"{API}/refunds/{uuid.uuid4()}",
+            headers=_auth(dedicated_key),
+        )
+
+        assert throttled.status_code == 429, throttled.text
+        assert "Retry-After" in throttled.headers
+    finally:
+        with migrator_engine.begin() as connection:
+            for table in _TENANT_TABLES:
+                connection.execute(
+                    text(
+                        f"DELETE FROM {SCHEMA}.{table} "
+                        "WHERE organization_id = :org"
+                    ),
+                    {"org": tenant.organization_id},
+                )
+
+            connection.execute(
+                text(
+                    f"DELETE FROM {SCHEMA}."
+                    "merchant_api_credential_scopes "
+                    "WHERE credential_id IN (SELECT id FROM "
+                    f"{SCHEMA}.merchant_api_credentials "
+                    "WHERE organization_id = :org)"
+                ),
+                {"org": tenant.organization_id},
+            )
+            connection.execute(
+                text(
+                    f"DELETE FROM {SCHEMA}.merchant_api_credentials "
+                    "WHERE organization_id = :org"
+                ),
+                {"org": tenant.organization_id},
+            )
+            connection.execute(
+                text(
+                    f"DELETE FROM {SCHEMA}.user_sessions "
+                    "WHERE user_id = :owner"
+                ),
+                {"owner": tenant.owner_id},
+            )
+            connection.execute(
+                text(
+                    f"DELETE FROM {SCHEMA}.organization_memberships "
+                    "WHERE organization_id = :org"
+                ),
+                {"org": tenant.organization_id},
+            )
+            connection.execute(
+                text(
+                    f"DELETE FROM {SCHEMA}.merchant_profiles "
+                    "WHERE organization_id = :org"
+                ),
+                {"org": tenant.organization_id},
+            )
+            connection.execute(
+                text(
+                    f"DELETE FROM {SCHEMA}.organizations "
+                    "WHERE id = :org"
+                ),
+                {"org": tenant.organization_id},
+            )
+            connection.execute(
+                text(
+                    f"DELETE FROM {SCHEMA}.users WHERE id = :owner"
+                ),
+                {"owner": tenant.owner_id},
+            )
+
+
 # ===============================================================
 # B. Request validation
 #

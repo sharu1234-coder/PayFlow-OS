@@ -21,6 +21,16 @@ from app.services.login_source_throttle import (
     LoginSourceRateLimited,
     enforce_login_source_limit,
 )
+from app.services.surface_throttle import (
+    RequestRateLimited,
+    RequestThrottleUnavailable,
+    enforce_register_source_limit,
+    enforce_resend_verification_source_limit,
+    enforce_verify_email_source_limit,
+    register_source_fingerprint,
+    resend_verification_source_fingerprint,
+    verify_email_source_fingerprint,
+)
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_db
@@ -49,6 +59,59 @@ router = APIRouter(
     prefix="/api/v1/auth",
     tags=["Authentication"],
 )
+
+
+def _identity_source_guard(
+    db: Session,
+    request: Request,
+    *,
+    fingerprint_fn,
+    enforce_fn,
+    unavailable_detail: str,
+) -> None:
+    """Tier-one guard shared by register, verify-email and resend.
+
+    Each of the three has no tenant and no existing identifier to
+    key a second tier on, so this is the whole of their
+    protection: one tenant-less bucket per client address. Raises
+    ``HTTPException`` directly -- 429 with the limiter's own
+    ``Retry-After``, or 503 when the address cannot be determined
+    or the limiter itself cannot decide. Fails closed either way,
+    the same posture every other limiter in this codebase takes.
+
+    Commits on its own (the enforcement functions do), so this
+    must run before any write the route it guards would make.
+    """
+
+    host = (
+        request.client.host if request.client is not None else None
+    )
+
+    try:
+        fingerprint = fingerprint_fn(
+            host, environment=get_settings().app_env
+        )
+    except ClientAddressUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=unavailable_detail,
+        ) from None
+
+    try:
+        enforce_fn(db, fingerprint=fingerprint)
+    except RequestRateLimited as limited:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests. Try again later.",
+            headers={
+                "Retry-After": str(limited.retry_after_seconds)
+            },
+        ) from None
+    except RequestThrottleUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=unavailable_detail,
+        ) from None
 
 
 class RegistrationRequest(BaseModel):
@@ -82,6 +145,7 @@ class RegistrationResponse(BaseModel):
 )
 def register_merchant(
     payload: RegistrationRequest,
+    request: Request,
     db: Session = Depends(get_db),
     sender: VerificationEmailSender | None = Depends(get_verification_sender),
 ) -> RegistrationResponse:
@@ -92,6 +156,14 @@ def register_merchant(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Registration is not enabled",
         )
+
+    _identity_source_guard(
+        db,
+        request,
+        fingerprint_fn=register_source_fingerprint,
+        enforce_fn=enforce_register_source_limit,
+        unavailable_detail="Registration is temporarily unavailable",
+    )
 
     normalized_email = str(payload.email).lower()
 
@@ -203,6 +275,7 @@ class VerifyEmailResponse(BaseModel):
 )
 def verify_email(
     payload: VerifyEmailRequest,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> VerifyEmailResponse:
     # Remain development-only until real email delivery,
@@ -212,6 +285,16 @@ def verify_email(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Email verification is not enabled",
         )
+
+    _identity_source_guard(
+        db,
+        request,
+        fingerprint_fn=verify_email_source_fingerprint,
+        enforce_fn=enforce_verify_email_source_limit,
+        unavailable_detail=(
+            "Email verification is temporarily unavailable"
+        ),
+    )
 
     with db.begin():
         verified = consume_email_verification(
@@ -243,6 +326,7 @@ class ResendVerificationResponse(BaseModel):
 )
 def resend_verification(
     payload: ResendVerificationRequest,
+    request: Request,
     db: Session = Depends(get_db),
     sender: VerificationEmailSender | None = Depends(
         get_verification_sender
@@ -253,6 +337,16 @@ def resend_verification(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Verification resend is not enabled",
         )
+
+    _identity_source_guard(
+        db,
+        request,
+        fingerprint_fn=resend_verification_source_fingerprint,
+        enforce_fn=enforce_resend_verification_source_limit,
+        unavailable_detail=(
+            "Verification resend is temporarily unavailable"
+        ),
+    )
 
     # Use the same public response regardless of account existence,
     # verification status, cooldown, or delivery outcome.
