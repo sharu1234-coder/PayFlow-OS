@@ -305,6 +305,10 @@ jobs:
           # PostgreSQL, including the concurrency proof for the
           # advisory lock this phase adds.
           PAYFLOW_REFUND_EVENT_PROCESSING_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.22, gap G32: the merchant dashboard's own
+          # refund workflow -- visibility, request, and
+          # synchronize -- as a browser session, not an API key.
+          PAYFLOW_REFUND_DASHBOARD_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
           # Refunds are off by default and switchable
           # independently of initiation, so CI turns them on
           # explicitly rather than inheriting the default.

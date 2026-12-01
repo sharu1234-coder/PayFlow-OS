@@ -39,7 +39,7 @@ blocked or planned, and the labels are meant literally.
 | Payment reference ownership | Implemented; write-once, enforced by a trigger and a revoked privilege |
 | Refunds | Planned (nothing exists; five prerequisites listed in the Phase 7G.15 report) |
 | Settlement, payouts, reconciliation | Planned (nothing exists) |
-| Merchant dashboard | Implemented; payments, checkout links, API keys, webhooks, activity |
+| Merchant dashboard | Implemented; payments, refunds, checkout links, API keys, webhooks, activity |
 | Outbound webhooks to merchants | Planned (nothing exists; the signing scheme is documented) |
 | Rate limiting on merchant surfaces | Planned (gap G29); the webhook path has its own |
 | Infrastructure, deployment | Planned (empty directory) |
@@ -150,6 +150,11 @@ GET    /dashboard
 GET    /dashboard/{organization_id}/payments
 POST   /dashboard/{organization_id}/payments
 GET    /dashboard/{organization_id}/payments/{order_id}
+POST   /dashboard/{organization_id}/payments/{order_id}
+           /attempts/{attempt_id}/refunds
+POST   /dashboard/{organization_id}/payments/{order_id}
+           /refunds/{refund_id}/synchronize
+GET    /dashboard/{organization_id}/refunds
 POST   /dashboard/{organization_id}/payments/{order_id}/checkouts
 GET    /dashboard/{organization_id}/checkouts
 GET    /dashboard/{organization_id}/api-keys

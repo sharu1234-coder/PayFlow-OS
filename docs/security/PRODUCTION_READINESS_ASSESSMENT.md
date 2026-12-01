@@ -1124,20 +1124,70 @@ endpoint only, matching where every other refund route already
 lives), and there is still no automatic, unattended application of
 a verified event — a merchant (or their integration) must ask.
 
-#### G32. Refunds are unreachable from the dashboard — NOT IMPLEMENTED
+#### G32. Refunds are unreachable from the dashboard — IMPLEMENTED
 
-**Added 2026-11-29 (Phase 7G.17).** The refund ledger and
-`POST /api/v1/merchant/payments/{payment_id}/refunds` are
-complete. The merchant
-dashboard has no refund control and no refunds list.
+**Added 2026-11-29 (Phase 7G.17). Closed 2026-12-01 (Phase
+7G.22).** The refund ledger and
+`POST /api/v1/merchant/payments/{payment_id}/refunds` were
+already complete; the merchant dashboard had no refund control
+and no refunds list. Both now exist, as new routes in
+`app/api/dashboard.py` calling the exact same services the
+merchant API calls (`request_refund`, `synchronize_refund`) with
+a session principal in place of an API credential — no second
+refund implementation, no new authorization path, no new rate
+limiter (the service's own, which authorizes, rate-limits and
+audits regardless of caller, already covers the dashboard for
+free).
 
-**Risk.** Not a security risk. A product one: a merchant who does
-not write code cannot refund a customer, which for a small
-business is the common case and is the audience the brief names.
+**What shipped.** The order page now shows, per succeeded
+payment, the refunded-or-reserved total, the amount a provider
+has actually confirmed, and what remains refundable — three
+figures, not one, because "reserved" and "settled" answer
+different questions and showing only one would misstate the
+other. A refund form appears exactly when there is still
+something to refund and the signed-in user's role carries
+`refunds.request` (owner, admin or finance); a role without it
+sees a plain explanation instead of a missing button, matching
+the convention the webhooks page already set for an absent
+capability. A refusal — wrong amount, exhausted limit, a
+provider outcome still unresolved, a role without permission —
+re-renders the same order page with a stated reason rather than
+losing it. A new org-wide refunds list page
+(`GET /dashboard/{organization_id}/refunds`) answers "what has
+this account refunded lately" without an order in hand. A
+"Synchronize" action on a still-pending refund replays verified
+provider events already on file, the same operation the API
+exposes, through the same service.
 
-**Remediation.** A refund control on the order page and a refunds
-view, both reading the service that already exists.
-**Dependencies:** none. **Complexity: M.**
+**Idempotency on a form a browser can resubmit.** The API's
+idempotency key comes from the caller; a browser form has none
+to carry, so the dashboard derives one from the request *and* a
+nonce the page mints on each render. A double-click or browser
+retry resubmits the same nonce and safely replays; reloading the
+page and submitting again states a genuinely new refund — which
+two separate partial refunds for the same amount and reason are
+allowed to be, and a purely content-derived key would have
+wrongly collapsed into one.
+
+**Verified**: the order page's refundable balance and refund
+form against a real partial-then-full refund sequence on
+PostgreSQL; a viewer role offered no form and refused even a
+hand-crafted POST; a double-submission replaying to exactly one
+refund row; an over-balance amount and a CSRF mismatch each
+refused in place with the order still shown; cross-tenant
+isolation on the one route that takes a payment-attempt
+identifier directly; and the synchronize route committing
+cleanly with nothing to apply. See
+`docs/security/PHASE_7G_22_IMPLEMENTATION_REPORT.md`.
+
+**What is still deliberately minimal, not hidden.** The refunds
+list page has no pagination or status filter (capped at 100
+rows) — the remediation note asked for "a refunds view," not a
+search surface, and this is the smallest one that answers the
+question. The dashboard applies no rate limit of its own on top
+of the service's; that was a deliberate choice; the service's
+own limiter already authorizes, rate-limits and audits regardless
+of which channel calls it. Neither is a security gap.
 
 #### G21. No clock-skew monitoring — NOT IMPLEMENTED
 

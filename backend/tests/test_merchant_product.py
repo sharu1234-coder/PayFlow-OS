@@ -1484,6 +1484,7 @@ def _every_page():
     }
 
     payment = {
+        "attempt_id": "33333333-3333-3333-3333-333333333333",
         "attempt_number": 1,
         "status": "succeeded",
         "provider_payment_id": "sim_pay_" + "a" * 32,
@@ -1497,6 +1498,23 @@ def _every_page():
                 "occurred_at": now,
             }
         ],
+        "currency": "INR",
+        "refunded_minor_units": 50000,
+        "refundable_minor_units": 24940000,
+        "settled_minor_units": 50000,
+        "posture": "partial",
+        "refund_nonce": "n" * 32,
+    }
+
+    refund = {
+        "id": "44444444-4444-4444-4444-444444444444",
+        "order_id": order["id"],
+        "amount_minor_units": 50000,
+        "currency": "INR",
+        "status": "pending",
+        "reason": "requested_by_customer",
+        "created_at": now,
+        "completed_at": None,
     }
 
     session = {
@@ -1534,7 +1552,14 @@ def _every_page():
             order=order,
             payments=[payment],
             sessions=[session],
+            refunds=[refund],
+            can_refund=True,
             csrf_token="c" * 64,
+        ),
+        "refunds": dashboard_pages.refunds_page(
+            organization_name="Anand & Co",
+            base="/dashboard/abc",
+            refunds=[refund],
         ),
         "checkouts": dashboard_pages.checkouts_page(
             organization_name="Anand & Co",
@@ -1646,7 +1671,7 @@ def test_every_page_renders():
 
     rendered = _every_page()
 
-    assert len(rendered) == 13, sorted(rendered)
+    assert len(rendered) == 14, sorted(rendered)
 
     for name, body in rendered.items():
         assert body.startswith("<!doctype html>"), name
@@ -1882,6 +1907,8 @@ def test_the_merchant_is_told_nothing_is_deducted():
             },
             payments=[],
             sessions=[],
+            refunds=[],
+            can_refund=False,
             csrf_token="c" * 64,
         )
     )

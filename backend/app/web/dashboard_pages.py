@@ -53,6 +53,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from app.payments.refund_policy import REFUND_REASON_VALUES
 from app.web.layout import (
     PRODUCT_NAME,
     document,
@@ -66,6 +67,7 @@ from app.web.render import Markup, html, join
 __all__ = [
     "NAV",
     "ORDER_FILTERS",
+    "REASON_WORDS",
     "activity_page",
     "api_keys_page",
     "checkout_created_page",
@@ -73,6 +75,7 @@ __all__ = [
     "order_page",
     "organization_picker_page",
     "payments_page",
+    "refunds_page",
     "webhooks_page",
 ]
 
@@ -87,6 +90,7 @@ SANDBOX_NOTE = (
 # attempts"; "Webhooks", not "Provider event inbox".
 NAV = (
     ("Payments", "payments"),
+    ("Refunds", "refunds"),
     ("Checkout links", "checkouts"),
     ("API keys", "api-keys"),
     ("Webhooks", "webhooks"),
@@ -118,6 +122,11 @@ STATE_TONES = {
     "cancelled": "refused",
     "processing": "pending",
     "requires_reconciliation": "pending",
+    # A refund's own pending state. Not "processing" or
+    # "requires_reconciliation": a refund has its own lifecycle
+    # (see `app/payments/refund_policy.py`) and the stored value
+    # really is the literal string "pending".
+    "pending": "pending",
 }
 
 # How a state is worded for a human. A stored value like
@@ -159,6 +168,41 @@ def _tag(state: str) -> Markup:
         '<span class="tag{modifier}">{label}</span>',
         modifier=f" tag--{tone}" if tone else "",
         label=_words(state),
+    )
+
+
+# A refund's three states, worded for a merchant. Separate from
+# `STATE_WORDS`: that vocabulary already uses "succeeded" to mean
+# "Paid", which is the right word for a payment and the wrong one
+# for a refund that succeeded in coming back.
+REFUND_STATE_WORDS = {
+    "pending": "Processing",
+    "succeeded": "Refunded",
+    "failed": "Not completed",
+}
+
+# Why a merchant said they were refunding. `REFUND_REASON_VALUES`
+# is the closed vocabulary the database itself admits; this is
+# only how each value reads to the merchant who chose it.
+REASON_WORDS = {
+    "requested_by_customer": "The customer asked for it",
+    "duplicate": "Duplicate payment",
+    "fraudulent": "Fraudulent",
+    "order_cancelled": "Order cancelled",
+    "service_not_delivered": "Service not delivered",
+    "other": "Other",
+}
+
+
+def _refund_tag(state: str) -> Markup:
+    tone = STATE_TONES.get(state)
+
+    return html(
+        '<span class="tag{modifier}">{label}</span>',
+        modifier=f" tag--{tone}" if tone else "",
+        label=REFUND_STATE_WORDS.get(
+            state, state.replace("_", " ")
+        ),
     )
 
 
@@ -490,6 +534,181 @@ def payments_page(
     )
 
 
+def _refund_reason_options() -> Markup:
+    return join([
+        html(
+            '<option value="{value}">{label}</option>',
+            value=value,
+            label=REASON_WORDS.get(value, value),
+        )
+        for value in REFUND_REASON_VALUES
+    ])
+
+
+def _refund_control(
+    payment,
+    *,
+    base: str,
+    order_id: str,
+    csrf_token: str,
+    can_refund: bool,
+) -> Markup:
+    """What a merchant sees under one payment, about refunding it.
+
+    Only a succeeded attempt can be refunded (Phase 7G.17's own
+    policy), so every other state renders nothing here -- the
+    figures below would all read zero and add nothing a merchant
+    needs. Three amounts, not one, because "refunded" and
+    "settled" answer different questions: the first is what still
+    counts against the balance, including a refund still in
+    flight; the second is what the provider has actually
+    confirmed. Showing only one would misstate the other.
+    """
+
+    if payment["status"] != "succeeded":
+        return Markup("")
+
+    facts = join([
+        statement_row(
+            "Refunded or pending",
+            format_amount(
+                payment["refunded_minor_units"],
+                payment["currency"],
+            ),
+        ),
+        statement_row(
+            "Confirmed by provider",
+            format_amount(
+                payment["settled_minor_units"],
+                payment["currency"],
+            ),
+        ),
+        statement_row(
+            "Still refundable",
+            format_amount(
+                payment["refundable_minor_units"],
+                payment["currency"],
+            ),
+        ),
+    ])
+
+    if payment["refundable_minor_units"] <= 0:
+        action = Markup("")
+    elif not can_refund:
+        action = _notice(
+            "Refunding this payment needs the owner, admin or "
+            "finance role. Ask someone with one of those roles."
+        )
+    else:
+        action = html(
+            '<form class="stack" method="post" '
+            'action="{base}/payments/{order_id}/attempts/'
+            '{attempt_id}/refunds">'
+            "{csrf}"
+            '<input type="hidden" name="refund_nonce" '
+            'value="{nonce}">'
+            '<input type="hidden" name="currency" '
+            'value="{currency}">'
+            "<fieldset>"
+            "<legend>Refund this payment</legend>"
+            '<p class="field">'
+            '<label class="field__label" '
+            'for="refund-amount-{attempt_id}">'
+            "Refund amount in paise</label>"
+            '<input id="refund-amount-{attempt_id}" '
+            'name="amount_minor_units" type="number" required '
+            'min="1" max="{max_amount}" step="1" '
+            'inputmode="numeric" value="{max_amount}">'
+            '<span class="field__hint">Up to {refundable}, '
+            "what is still refundable on this payment.</span>"
+            "</p>"
+            '<p class="field">'
+            '<label class="field__label" '
+            'for="refund-reason-{attempt_id}">'
+            "Why you are refunding</label>"
+            '<select id="refund-reason-{attempt_id}" '
+            'name="reason" required>{reasons}</select>'
+            "</p>"
+            '<p class="row-actions">'
+            '<button class="button button--inline" '
+            'type="submit">Refund this payment</button></p>'
+            "</fieldset></form>",
+            base=base,
+            order_id=order_id,
+            attempt_id=payment["attempt_id"],
+            csrf=_csrf(csrf_token),
+            nonce=payment["refund_nonce"],
+            currency=payment["currency"],
+            max_amount=payment["refundable_minor_units"],
+            refundable=format_amount(
+                payment["refundable_minor_units"],
+                payment["currency"],
+            ),
+            reasons=_refund_reason_options(),
+        )
+
+    return join([
+        html('<dl class="statement">{}</dl>', facts),
+        action,
+    ])
+
+
+def _refunds_table(refunds, *, base: str, order_id: str,
+                    csrf_token: str) -> Markup:
+    rows = join([
+        html(
+            "<tr>"
+            '<td class="num">{amount}</td>'
+            "<td>{state}</td>"
+            "<td>{reason}</td>"
+            "<td>{created}</td>"
+            "<td>{completed}</td>"
+            "<td>{actions}</td>"
+            "</tr>",
+            amount=format_amount(
+                row["amount_minor_units"], row["currency"]
+            ),
+            state=_refund_tag(row["status"]),
+            reason=REASON_WORDS.get(row["reason"], row["reason"]),
+            created=_moment(row["created_at"]),
+            completed=_moment(row["completed_at"]),
+            actions=(
+                html(
+                    '<form method="post" '
+                    'action="{base}/payments/{order_id}/'
+                    'refunds/{rid}/synchronize">'
+                    "{csrf}"
+                    '<button class="button button--quiet '
+                    'button--inline" type="submit">'
+                    "Synchronize</button></form>",
+                    base=base,
+                    order_id=order_id,
+                    rid=row["id"],
+                    csrf=_csrf(csrf_token),
+                )
+                if row["status"] == "pending"
+                else Markup("—")
+            ),
+        )
+        for row in refunds
+    ])
+
+    return html(
+        '<div class="stack">'
+        '<h2 class="main__title">Refunds</h2>'
+        '<div class="scroller"><table>'
+        "<caption>{count} refunds for this order, newest "
+        "first. A pending one can be synchronized against "
+        "verified provider events already on file.</caption>"
+        '<thead><tr><th class="num">Amount</th><th>State</th>'
+        "<th>Reason</th><th>Requested</th><th>Completed</th>"
+        "<th>Actions</th></tr></thead>"
+        "<tbody>{rows}</tbody></table></div></div>",
+        count=len(refunds),
+        rows=rows,
+    )
+
+
 def order_page(
     *,
     organization_name: str,
@@ -497,6 +716,8 @@ def order_page(
     order,
     payments,
     sessions,
+    refunds,
+    can_refund: bool,
     csrf_token: str,
     notice: str = "",
     notice_tone: str = "",
@@ -554,9 +775,17 @@ def order_page(
                 "Payment {number} — {state}</h2>"
                 '<dl class="statement">{facts}</dl>'
                 '<ul class="history">{transitions}</ul>'
+                "{refund}"
                 "</div>",
                 number=payment["attempt_number"],
                 state=_words(payment["status"]),
+                refund=_refund_control(
+                    payment,
+                    base=base,
+                    order_id=order["id"],
+                    csrf_token=csrf_token,
+                    can_refund=can_refund,
+                ),
                 facts=join([
                     statement_row(
                         "Provider reference",
@@ -641,6 +870,17 @@ def order_page(
     else:
         session_table = Markup("")
 
+    refund_table = (
+        _refunds_table(
+            refunds,
+            base=base,
+            order_id=order["id"],
+            csrf_token=csrf_token,
+        )
+        if refunds
+        else Markup("")
+    )
+
     checkout_form = (
         html(
             '<form class="stack" method="post" '
@@ -717,6 +957,7 @@ def order_page(
                 join(rows),
             ),
             history,
+            refund_table,
             session_table,
             checkout_form,
         ]),
@@ -793,6 +1034,81 @@ def checkout_created_page(
                 oid=order_id,
             ),
         ]),
+    )
+
+
+# ---------------------------------------------------------------
+# Refunds.
+# ---------------------------------------------------------------
+
+
+def refunds_page(
+    *,
+    organization_name: str,
+    base: str,
+    refunds,
+) -> Markup:
+    """Every refund in this account, across every order.
+
+    The per-order view (`order_page`) is where a refund is
+    created and where its own order's context lives; this page
+    answers the other question, "what has this account refunded,
+    lately" -- the one a merchant asks without an order in hand.
+    """
+
+    if refunds:
+        rows = join([
+            html(
+                "<tr>"
+                '<td><a href="{href}">{order}</a></td>'
+                '<td class="num">{amount}</td>'
+                "<td>{state}</td>"
+                "<td>{reason}</td>"
+                "<td>{created}</td>"
+                "<td>{completed}</td>"
+                "</tr>",
+                href=f"{base}/payments/{row['order_id']}",
+                order=row["order_id"],
+                amount=format_amount(
+                    row["amount_minor_units"],
+                    row["currency"],
+                ),
+                state=_refund_tag(row["status"]),
+                reason=REASON_WORDS.get(
+                    row["reason"], row["reason"]
+                ),
+                created=_moment(row["created_at"]),
+                completed=_moment(row["completed_at"]),
+            )
+            for row in refunds
+        ])
+
+        body = html(
+            '<div class="scroller"><table>'
+            "<caption>{count} refunds, newest first.</caption>"
+            "<thead><tr><th>Order</th>"
+            '<th class="num">Amount</th><th>State</th>'
+            "<th>Reason</th><th>Requested</th>"
+            "<th>Completed</th></tr></thead>"
+            "<tbody>{rows}</tbody></table></div>",
+            count=len(refunds),
+            rows=rows,
+        )
+    else:
+        body = _empty(
+            "No refunds yet",
+            "A refund appears here as soon as one is requested "
+            "from an order's page, whatever its outcome turns "
+            "out to be.",
+        )
+
+    return _shell(
+        title="Refunds",
+        organization_name=organization_name,
+        base=base,
+        current="refunds",
+        heading="Refunds",
+        body=body,
     )
 
 
@@ -1046,10 +1362,7 @@ SCOPE_DESCRIPTIONS = {
     "payments.create": (
         "Create orders and checkout links, and start payments."
     ),
-    "refunds.request": (
-        "Request refunds. Nothing accepts this yet; see the "
-        "API reference."
-    ),
+    "refunds.request": "Request refunds on captured payments.",
     "reports.read": (
         "Read reports. Nothing accepts this yet; see the API "
         "reference."
@@ -1373,6 +1686,10 @@ EVENT_WORDS = {
     "credential.issued": "API key created",
     "credential.rotated": "API key rotated",
     "credential.revoked": "API key revoked",
+    "refund.requested": "Refund requested",
+    "refund.denied": "Refund refused",
+    "refund.succeeded": "Refund completed",
+    "refund.failed": "Refund did not complete",
     "security.authorization_denied": "Access refused",
 }
 

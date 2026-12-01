@@ -108,6 +108,11 @@ class AttemptStatusView:
     state: PaymentState
     created_at: datetime
     transitions: tuple[TransitionView, ...]
+    #: The attempt's refunded-or-reserved total. Phase 7G.22.
+    #: Carried here, rather than read separately by every caller
+    #: that needs it, because it already lives on the same row
+    #: this view is built from.
+    refunded_minor_units: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +247,7 @@ def _attempt_view(
             organization_id=organization_id,
             attempt_id=row.id,
         ),
+        refunded_minor_units=row.refunded_minor_units,
     )
 
 
@@ -256,6 +262,7 @@ _ATTEMPT_COLUMNS = (
     PaymentAttempt.provider_payment_id,
     PaymentAttempt.status,
     PaymentAttempt.created_at,
+    PaymentAttempt.refunded_minor_units,
 )
 
 

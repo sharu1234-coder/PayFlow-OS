@@ -8,6 +8,11 @@ development environment and the sandbox flag are both set.
     GET  /dashboard/{organization_id}/payments
     POST /dashboard/{organization_id}/payments
     GET  /dashboard/{organization_id}/payments/{order_id}
+    POST /dashboard/{organization_id}/payments/{order_id}
+         /attempts/{attempt_id}/refunds
+    POST /dashboard/{organization_id}/payments/{order_id}
+         /refunds/{refund_id}/synchronize
+    GET  /dashboard/{organization_id}/refunds
     POST /dashboard/{organization_id}/payments/{order_id}/checkouts
     GET  /dashboard/{organization_id}/checkouts
     GET  /dashboard/{organization_id}/api-keys
@@ -60,6 +65,7 @@ result, not a silent double charge.
 
 from __future__ import annotations
 
+import secrets
 import uuid
 from urllib.parse import parse_qsl
 
@@ -90,6 +96,12 @@ from app.payments.contracts import (
     MAX_MINOR_UNITS,
     CreatePaymentCommand,
     Money,
+)
+from app.payments.refund_policy import (
+    RefundRefusal,
+    RefundRefused,
+    derive_refund_posture,
+    refundable_balance,
 )
 from app.services.checkout_sessions import (
     CheckoutAccessDenied,
@@ -122,6 +134,7 @@ from app.services.organization_access import (
     get_accessible_organization,
     list_accessible_organizations,
 )
+from app.services.organization_rbac import permissions_for_role
 from app.services.payment_audit import (
     PaymentAuditAccessDenied,
     list_events,
@@ -137,12 +150,28 @@ from app.services.payment_orders import (
 )
 from app.services.payment_principals import (
     MerchantUserPrincipal,
+    PrincipalDenied,
 )
 from app.services.payment_status import (
     PaymentStatusAccessDenied,
     PaymentStatusNotFound,
     PaymentStatusUnavailable,
     read_payment_order,
+)
+from app.services.refund_event_processing import (
+    ProcessingConflict,
+    ProcessingNotEnabled,
+    RefundEventNotFound,
+    synchronize_refund,
+)
+from app.services.refunds import (
+    REFUND_PERMISSION,
+    RefundConflict,
+    RefundUnresolved,
+    RefundsUnavailable,
+    list_refunds,
+    request_refund,
+    settled_total,
 )
 from app.services.session_csrf import (
     csrf_token_for_session,
@@ -211,6 +240,32 @@ def _principal(user: User) -> MerchantUserPrincipal:
     """
 
     return MerchantUserPrincipal(user_id=user.id)
+
+
+def _can_request_refunds(
+    db: Session,
+    user: User,
+    organization_id: uuid.UUID,
+) -> bool:
+    """Whether this role carries ``refunds.request``, for display.
+
+    Advisory only: it decides whether the order page offers the
+    refund form, nothing more. ``request_refund`` re-authorizes
+    independently, so a role revoked between this check and that
+    submission is still refused there, not merely hidden here.
+    """
+
+    access = get_accessible_organization(
+        db, user.id, organization_id
+    )
+
+    if access is None:
+        return False
+
+    role = access[1]
+    role = role.value if hasattr(role, "value") else str(role)
+
+    return REFUND_PERMISSION in permissions_for_role(role)
 
 
 async def read_form(request: Request) -> dict[str, list[str]]:
@@ -685,6 +740,166 @@ def _again(
     )
 
 
+def _attempt_payload(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    attempt,
+) -> dict:
+    """One payment attempt, plus what the refund policy says
+    about it.
+
+    The policy functions are pure and take only the two stored
+    integers; calling them here, once, is cheaper and safer than
+    asking the template to recompute them.
+    """
+
+    refundable = refundable_balance(
+        captured_minor_units=attempt.amount.minor_units,
+        refunded_minor_units=attempt.refunded_minor_units,
+    )
+
+    posture = derive_refund_posture(
+        captured_minor_units=attempt.amount.minor_units,
+        refunded_minor_units=attempt.refunded_minor_units,
+    )
+
+    return {
+        "attempt_id": str(attempt.attempt_id),
+        "attempt_number": attempt.attempt_number,
+        "status": attempt.state.value,
+        "provider_payment_id": attempt.provider_payment_id,
+        "created_at": attempt.created_at,
+        "transitions": [
+            {
+                "from_status": item.from_state.value,
+                "to_status": item.to_state.value,
+                "trigger": item.trigger,
+                "reason": item.reason,
+                "occurred_at": item.occurred_at,
+            }
+            for item in attempt.transitions
+        ],
+        "currency": attempt.amount.currency,
+        "refunded_minor_units": attempt.refunded_minor_units,
+        "refundable_minor_units": refundable,
+        "settled_minor_units": settled_total(
+            db,
+            organization_id=organization_id,
+            attempt_id=attempt.attempt_id,
+        ),
+        "posture": posture.value,
+        # One fresh value per render, carried in a hidden field so
+        # a double-click/resubmit of *this* rendering of the form
+        # replays the same refund, while reloading the page and
+        # submitting again states a new one. See
+        # `create_refund_view`.
+        "refund_nonce": secrets.token_hex(16),
+    }
+
+
+def _order_response(
+    db: Session,
+    *,
+    user: User,
+    organization_id: uuid.UUID,
+    order_id: uuid.UUID,
+    name: str,
+    session_token: str | None,
+    notice: str = "",
+    notice_tone: str = "",
+    code: int = 200,
+) -> Response:
+    """Build the order page, fresh from the database.
+
+    The one place that assembles it, so a plain visit
+    (``order_view``) and a refusal that must show the order again
+    (every failure branch of ``create_refund_view`` and
+    ``synchronize_refund_view``) agree on exactly what a merchant
+    sees.
+    """
+
+    view = read_payment_order(
+        db,
+        actor_user_id=user.id,
+        organization_id=organization_id,
+        order_id=order_id,
+    )
+
+    sessions = list_checkout_sessions(
+        db,
+        principal=_principal(user),
+        organization_id=organization_id,
+        order_id=order_id,
+    )
+
+    refunds = list_refunds(
+        db,
+        organization_id=organization_id,
+        order_id=order_id,
+        limit=50,
+    )
+
+    return _html(
+        pages.order_page(
+            organization_name=name,
+            base=_base(organization_id),
+            order={
+                "id": str(view.order_id),
+                "reference": view.merchant_order_reference,
+                "amount_minor_units": view.amount.minor_units,
+                "currency": view.amount.currency,
+                "status": view.status,
+                "derived_status": view.derived_state.value,
+                "created_at": view.created_at,
+            },
+            payments=[
+                _attempt_payload(
+                    db,
+                    organization_id=organization_id,
+                    attempt=attempt,
+                )
+                for attempt in view.attempts
+            ],
+            sessions=[
+                {
+                    "status": item.status,
+                    "expired": item.expired,
+                    "created_at": item.created_at,
+                    "expires_at": item.expires_at,
+                    "created_via": item.created_via,
+                }
+                for item in sessions
+            ],
+            refunds=[
+                {
+                    "id": str(row["id"]),
+                    "amount_minor_units": (
+                        row["amount_minor_units"]
+                    ),
+                    "currency": row["currency"],
+                    "status": row["status"],
+                    "reason": row["reason"],
+                    "created_at": row["created_at"],
+                    "completed_at": row["completed_at"],
+                }
+                for row in refunds
+            ],
+            can_refund=_can_request_refunds(
+                db, user, organization_id
+            ),
+            csrf_token=(
+                csrf_token_for_session(session_token)
+                if session_token
+                else ""
+            ),
+            notice=notice,
+            notice_tone=notice_tone,
+        ),
+        code=code,
+    )
+
+
 @router.get(
     "/{organization_id}/payments/{order_id}",
     response_class=HTMLResponse,
@@ -706,18 +921,13 @@ def order_view(
     try:
         name = _organization(db, user, organization_id)
 
-        view = read_payment_order(
+        response = _order_response(
             db,
-            actor_user_id=user.id,
+            user=user,
             organization_id=organization_id,
             order_id=order_id,
-        )
-
-        sessions = list_checkout_sessions(
-            db,
-            principal=_principal(user),
-            organization_id=organization_id,
-            order_id=order_id,
+            name=name,
+            session_token=session_token,
         )
 
     except (
@@ -752,59 +962,7 @@ def order_view(
     finally:
         db.rollback()
 
-    return _html(
-        pages.order_page(
-            organization_name=name,
-            base=_base(organization_id),
-            order={
-                "id": str(view.order_id),
-                "reference": view.merchant_order_reference,
-                "amount_minor_units": view.amount.minor_units,
-                "currency": view.amount.currency,
-                "status": view.status,
-                "derived_status": view.derived_state.value,
-                "created_at": view.created_at,
-            },
-            payments=[
-                {
-                    "attempt_number": attempt.attempt_number,
-                    "status": attempt.state.value,
-                    "provider_payment_id": (
-                        attempt.provider_payment_id
-                    ),
-                    "created_at": attempt.created_at,
-                    "transitions": [
-                        {
-                            "from_status": (
-                                item.from_state.value
-                            ),
-                            "to_status": item.to_state.value,
-                            "trigger": item.trigger,
-                            "reason": item.reason,
-                            "occurred_at": item.occurred_at,
-                        }
-                        for item in attempt.transitions
-                    ],
-                }
-                for attempt in view.attempts
-            ],
-            sessions=[
-                {
-                    "status": item.status,
-                    "expired": item.expired,
-                    "created_at": item.created_at,
-                    "expires_at": item.expires_at,
-                    "created_via": item.created_via,
-                }
-                for item in sessions
-            ],
-            csrf_token=(
-                csrf_token_for_session(session_token)
-                if session_token
-                else ""
-            ),
-        )
-    )
+    return response
 
 
 @router.post(
@@ -992,6 +1150,438 @@ def create_checkout_view(
             checkout_url=url,
             expires_at=issued.expires_at,
             superseded=issued.superseded,
+        )
+    )
+
+
+# ---------------------------------------------------------------
+# Refunds. Phase 7G.22, closing gap G32.
+# ---------------------------------------------------------------
+#
+# Both routes below call the exact service `merchant_api.py` calls
+# for the same operation -- `request_refund`, `synchronize_refund`
+# -- with a `MerchantUserPrincipal` in place of an API credential.
+# Nothing about refund policy, rate limiting, idempotency or the
+# audit trail is reimplemented: this is the dashboard's session
+# standing in for a credential the service already knows how to
+# authorize, exactly as every other dashboard route stands in for
+# one.
+
+
+# The policy's stable refusal codes, worded for the merchant who
+# just submitted the form. Kept beside the route rather than in
+# `app.web.dashboard_pages` because it is a mapping from the
+# service's vocabulary, not a page's own words -- the same reason
+# `merchant_api.py`'s `CODES` dict lives beside its routes.
+_REFUSAL_MESSAGES = {
+    RefundRefusal.ATTEMPT_NOT_REFUNDABLE: (
+        "This payment cannot be refunded. Only a succeeded, not "
+        "yet fully refunded payment can be."
+    ),
+    RefundRefusal.CURRENCY_MISMATCH: (
+        "The refund currency must match the payment's own."
+    ),
+    RefundRefusal.AMOUNT_NOT_POSITIVE: (
+        "Enter an amount greater than zero."
+    ),
+    RefundRefusal.AMOUNT_BELOW_MINIMUM: (
+        "A refund must be at least 100 minor units, unless it "
+        "is for the whole remaining balance."
+    ),
+    RefundRefusal.AMOUNT_EXCEEDS_REFUNDABLE: (
+        "That is more than is still refundable on this payment."
+    ),
+    RefundRefusal.REFUND_LIMIT_REACHED: (
+        "This payment has reached its limit on the number of "
+        "refunds."
+    ),
+    RefundRefusal.REASON_NOT_RECOGNISED: (
+        "Choose one of the listed reasons."
+    ),
+}
+
+_CONFLICT_MESSAGES = {
+    "idempotency_key_reused": (
+        "That refund form had already been used for a different "
+        "request. Reload the page and try again."
+    ),
+    "refund_in_progress": (
+        "Another refund for this payment is still in flight. "
+        "Wait for it to finish, then try again."
+    ),
+    "refund_requires_reconciliation": (
+        "An earlier refund's outcome is still unknown and is "
+        "holding this payment's balance. It must be resolved "
+        "before another refund can be requested."
+    ),
+    "refund_balance_moved": (
+        "Another refund changed this payment's refundable "
+        "balance just now. Reload the page and try again."
+    ),
+}
+
+
+@router.post(
+    "/{organization_id}/payments/{order_id}/attempts"
+    "/{attempt_id}/refunds",
+    response_class=HTMLResponse,
+)
+def create_refund_view(
+    organization_id: uuid.UUID,
+    order_id: uuid.UUID,
+    attempt_id: uuid.UUID,
+    form: dict = Depends(read_form),
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """Refund some or all of one captured payment.
+
+    Redirects on success: unlike a checkout link or an API key
+    secret, a refund receipt holds nothing that would be lost to
+    a refresh, and the order page's own refund history is the
+    confirmation. Every refusal instead re-renders that same page
+    with a plain explanation, so a merchant never loses the order
+    they were looking at.
+
+    The idempotency key is derived from the request *and* a nonce
+    the order page minted when it was rendered. A double-click or
+    a browser retry resubmits the same nonce and safely replays;
+    reloading the page and submitting again gets a new nonce and
+    states a genuinely new refund, which two separate partial
+    refunds for the same amount and reason are allowed to be.
+    """
+
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+
+    if not _csrf_ok(session_token, form):
+        db.rollback()
+
+        return _order_response(
+            db,
+            user=user,
+            organization_id=organization_id,
+            order_id=order_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "That form had expired. Check the values and "
+                "submit again."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    amount = _integer(form, "amount_minor_units", 0)
+    currency = _one(form, "currency").upper()
+    reason = _one(form, "reason")
+    nonce = _one(form, "refund_nonce")
+
+    idempotency_key = "dashrf_" + uuid.uuid5(
+        uuid.NAMESPACE_OID,
+        f"{organization_id}:{attempt_id}:{amount}:"
+        f"{currency}:{reason}:{nonce}",
+    ).hex
+
+    try:
+        request_refund(
+            db,
+            principal=_principal(user),
+            organization_id=organization_id,
+            attempt_id=attempt_id,
+            amount_minor_units=amount,
+            currency=currency,
+            reason=reason,
+            idempotency_key=idempotency_key,
+        )
+
+    except PrincipalDenied:
+        db.rollback()
+
+        return _order_response(
+            db,
+            user=user,
+            organization_id=organization_id,
+            order_id=order_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "Your role cannot request refunds. Ask an "
+                "owner, admin or finance member of this account."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except RefundsUnavailable:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    except RefundUnresolved:
+        db.rollback()
+
+        return _order_response(
+            db,
+            user=user,
+            organization_id=organization_id,
+            order_id=order_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "The provider did not confirm this refund. It "
+                "may still be applied once it is reconciled. Do "
+                "not submit this again with new values; reload "
+                "the page and check back."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except RefundRefused as refused:
+        db.rollback()
+
+        return _order_response(
+            db,
+            user=user,
+            organization_id=organization_id,
+            order_id=order_id,
+            name=name,
+            session_token=session_token,
+            notice=_REFUSAL_MESSAGES.get(
+                refused.refusal,
+                "That refund could not be requested.",
+            ),
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except RefundConflict as conflict:
+        db.rollback()
+
+        return _order_response(
+            db,
+            user=user,
+            organization_id=organization_id,
+            order_id=order_id,
+            name=name,
+            session_token=session_token,
+            notice=_CONFLICT_MESSAGES.get(
+                conflict.code,
+                "That refund could not be requested just now. "
+                "Try again.",
+            ),
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        metrics.DATABASE_FAILURES.increment(
+            operation="dashboard"
+        )
+
+        return _order_response(
+            db,
+            user=user,
+            organization_id=organization_id,
+            order_id=order_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "The refund could not be requested just now. "
+                "Nothing was saved. Try again."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return _redirect(
+        f"{_base(organization_id)}/payments/{order_id}"
+    )
+
+
+@router.post(
+    "/{organization_id}/payments/{order_id}/refunds"
+    "/{refund_id}/synchronize",
+    response_class=HTMLResponse,
+)
+def synchronize_refund_view(
+    organization_id: uuid.UUID,
+    order_id: uuid.UUID,
+    refund_id: uuid.UUID,
+    form: dict = Depends(read_form),
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """Replay verified provider events for one refund.
+
+    Always safe to repeat: it only applies evidence already
+    verified and durably stored, under its own advisory lock, and
+    never calls a provider itself. Redirects either way -- the
+    order page's own refund row, re-read fresh, is the report.
+    """
+
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+
+    if not _csrf_ok(session_token, form):
+        db.rollback()
+
+        return _order_response(
+            db,
+            user=user,
+            organization_id=organization_id,
+            order_id=order_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "That form had expired. Check the values and "
+                "submit again."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    try:
+        synchronize_refund(
+            db,
+            organization_id=organization_id,
+            refund_id=refund_id,
+        )
+
+        db.commit()
+
+    except ProcessingNotEnabled:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    except RefundEventNotFound:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        ) from None
+
+    except ProcessingConflict:
+        db.rollback()
+
+        return _order_response(
+            db,
+            user=user,
+            organization_id=organization_id,
+            order_id=order_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "A verified provider event conflicts with this "
+                "refund's recorded state. This needs a person to "
+                "look at it before anything else is tried."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_409_CONFLICT,
+        )
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        metrics.DATABASE_FAILURES.increment(
+            operation="dashboard"
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return _redirect(
+        f"{_base(organization_id)}/payments/{order_id}"
+    )
+
+
+@router.get(
+    "/{organization_id}/refunds",
+    response_class=HTMLResponse,
+)
+def refunds_view(
+    organization_id: uuid.UUID,
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Every refund in this account, newest first."""
+
+    _require_enabled()
+
+    try:
+        name = _organization(db, user, organization_id)
+
+        refunds = list_refunds(
+            db,
+            organization_id=organization_id,
+            limit=100,
+        )
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        metrics.DATABASE_FAILURES.increment(
+            operation="dashboard"
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    finally:
+        db.rollback()
+
+    return _html(
+        pages.refunds_page(
+            organization_name=name,
+            base=_base(organization_id),
+            refunds=[
+                {
+                    "id": str(row["id"]),
+                    "order_id": str(row["order_id"]),
+                    "amount_minor_units": (
+                        row["amount_minor_units"]
+                    ),
+                    "currency": row["currency"],
+                    "status": row["status"],
+                    "reason": row["reason"],
+                    "created_at": row["created_at"],
+                    "completed_at": row["completed_at"],
+                }
+                for row in refunds
+            ],
         )
     )
 
