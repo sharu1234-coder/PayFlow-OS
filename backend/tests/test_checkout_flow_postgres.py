@@ -82,6 +82,7 @@ from app.services import (
     payment_initiation,
     payment_transitions,
     provider_event_processing,
+    surface_throttle,
 )
 from app.services.session_csrf import csrf_token_for_session
 from app.verifier_main import create_verifier_app
@@ -194,6 +195,7 @@ _SETTINGS_MODULES = (
     payment_transitions,
     provider_event_processing,
     provider_resolution,
+    surface_throttle,
 )
 
 
@@ -204,6 +206,24 @@ def flow_settings():
         sandbox_payment_attempts_enabled=True,
         payment_transitions_enabled=True,
         merchant_api_credentials_enabled=True,
+        # Phase 7G.25. These three scopes are new this phase and
+        # nothing in this file deliberately fills them the way
+        # `_fill_order_bucket` does for `order_org`/
+        # `checkout_create_org` (those keep their real, default
+        # ceilings -- several tests below depend on filling them
+        # to a known count and must still see a 429). Session
+        # reads, session-initiated payments and the decline signal
+        # have no such test here, so they are raised generously to
+        # keep this module's own ordinary volume -- not abuse --
+        # from tripping a ceiling meant to catch the latter; the
+        # ceilings themselves are proved by
+        # `test_surface_throttle_postgres.py` and
+        # `test_surface_rate_policy.py`, not here.
+        session_read_org_rate_ceiling=10_000,
+        session_read_actor_rate_ceiling=10_000,
+        session_payment_org_rate_ceiling=10_000,
+        session_payment_actor_rate_ceiling=10_000,
+        checkout_decline_org_rate_ceiling=10_000,
     )
 
     originals = {}
@@ -1906,6 +1926,100 @@ def test_an_unconfirmed_payment_is_visible_not_silent(
 
 
 # ===============================================================
+# E3. Card-testing resistance, Phase 7G.25
+# ===============================================================
+
+
+def test_a_decline_cluster_blocks_new_checkout_sessions(
+    merchant_client,
+    tenants,
+    migrator_engine,
+    flow_settings,
+    monkeypatch,
+):
+    """Gap G29, carding resistance.
+
+    Each declined payment against this tenant's checkout is a
+    definite outcome (``InitiationOutcome.DECLINED``), recorded
+    against ``checkout_decline_org``. Once enough cluster, new
+    checkout-session creation for this tenant refuses -- even
+    though none of the three ordinary creation ceilings
+    (org/actor/order) are anywhere near exhausted, since each
+    decline here uses a fresh order.
+    """
+
+    tenant = tenants["other"]
+
+    with migrator_engine.begin() as connection:
+        connection.execute(
+            text(
+                f"DELETE FROM {SCHEMA}.request_throttle_attempts "
+                "WHERE organization_id = :org "
+                "AND scope = 'checkout_decline_org'"
+            ),
+            {"org": tenant.organization_id},
+        )
+
+    tight = _Shim(
+        flow_settings, checkout_decline_org_rate_ceiling=2
+    )
+
+    monkeypatch.setattr(
+        surface_throttle, "get_settings", lambda: tight
+    )
+
+    for _ in range(3):
+        order_id, _ = _create_order(merchant_client, tenant)
+
+        token, _, _ = _create_checkout(
+            merchant_client,
+            tenant,
+            order_id,
+        )
+
+        response = _pay(merchant_client, token)
+
+        assert response.status_code == 200, response.text
+        assert "Payment declined." in response.text
+
+    with migrator_engine.begin() as connection:
+        declined = connection.execute(
+            text(
+                "SELECT count(*) "
+                f"FROM {SCHEMA}.request_throttle_attempts "
+                "WHERE organization_id = :org "
+                "AND scope = 'checkout_decline_org'"
+            ),
+            {"org": tenant.organization_id},
+        ).scalar_one()
+
+    assert declined == 3
+
+    # A fourth order, on a tenant whose decline bucket is already
+    # over its (tightened) ceiling: refused before any session is
+    # created, regardless of the ordinary creation ceilings.
+    order_id, _ = _create_order(merchant_client, tenant)
+
+    response = merchant_client.post(
+        f"{_base(tenant)}/payments/{order_id}/checkouts",
+        headers=_form_headers(tenant),
+        content=f"csrf_token={_form_csrf(tenant)}&lifetime_minutes=30",
+    )
+
+    assert response.status_code == 429, response.text
+
+    with migrator_engine.begin() as connection:
+        connection.execute(
+            text(
+                f"DELETE FROM {SCHEMA}.request_throttle_attempts "
+                "WHERE organization_id = :org "
+                "AND scope = 'checkout_decline_org'"
+            ),
+            {"org": tenant.organization_id},
+        )
+
+
+# ===============================================================
 # F. Secrets appear exactly once
 # ===============================================================
 
@@ -3336,6 +3450,28 @@ def _fill_order_bucket(engine, organization_id, scope, count):
             )
 
 
+def _drain_bucket(engine, organization_id, scope):
+    """Remove every row `_fill_order_bucket` put in one bucket.
+
+    Phase 7G.25. This tenant's `order_org`/`checkout_create_org`
+    buckets are no longer read only by the API route this test
+    exercises: `create_order_view`/`create_checkout_view` now
+    share them too, and this tenant is reused by dozens of other
+    tests in this module. Left unfilled, 200 rows this test wrote
+    on purpose would otherwise throttle an unrelated later test's
+    dashboard form submission for no reason it could see.
+    """
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "DELETE FROM payflow.request_throttle_attempts "
+                "WHERE organization_id = :org AND scope = :scope"
+            ),
+            {"org": organization_id, "scope": scope},
+        )
+
+
 def test_order_creation_answers_429_with_retry_after(
     merchant_client,
     tenants,
@@ -3372,6 +3508,8 @@ def test_order_creation_answers_429_with_retry_after(
 
     assert retry_after is not None
     assert int(retry_after) >= 1
+
+    _drain_bucket(migrator_engine, organization_id, "order_org")
 
 
 def test_a_throttled_order_creation_creates_no_order(
@@ -3419,6 +3557,8 @@ def test_a_throttled_order_creation_creates_no_order(
         ).scalar_one()
 
     assert orders == 0
+
+    _drain_bucket(migrator_engine, organization_id, "order_org")
 
 
 def test_the_429_body_names_no_ceiling_or_bucket(
@@ -3468,6 +3608,8 @@ def test_the_429_body_names_no_ceiling_or_bucket(
         "window",
     ):
         assert forbidden not in body, forbidden
+
+    _drain_bucket(migrator_engine, organization_id, "order_org")
 
 
 def test_a_throttled_checkout_creation_invalidates_no_link(
@@ -3522,6 +3664,10 @@ def test_a_throttled_checkout_creation_invalidates_no_link(
     alive = merchant_client.get(f"/checkout/{token}")
 
     assert alive.status_code == 200
+
+    _drain_bucket(
+        migrator_engine, organization_id, "checkout_create_org"
+    )
 
 
 def test_the_checkout_poll_survives_its_own_designed_rate(

@@ -1117,6 +1117,98 @@ merchant surface" because it remains true:**
   not claim it does.
 - **`/health/*`.** Unchanged, and correctly so.
 
+**NARROWED FURTHER, by Phase 7G.25.** Research-first this phase
+(`docs/security/PHASE_7G_25_RESEARCH_AND_PLAN.md`), reading current
+Hyperswitch, Cashfree, Razorpay, Adyen and OWASP guidance before
+touching code, as `docs/DELIVERY_PLAN.md` item 11 now requires
+permanently. Three findings closed or narrowed real gaps; one
+research question was answered without new infrastructure.
+
+- **The dashboard's read routes are now covered.** The order list,
+  one order, the refund list, the checkout list, the API-key list,
+  the webhook-delivery list and the activity log share one pair of
+  tenant-scoped buckets, `session_read_org`/`session_read_actor`
+  (300/150 per minute, the same sizing `merchant_read` and
+  `dashboard_refund` already use) -- reusing
+  `_enforce_tenant_scoped` unchanged. The prior phase's own
+  reasoning for leaving this open ("one human reading their own
+  orders is a different problem... not a security gap this phase
+  found evidence for") is superseded by this phase's explicit
+  instruction to close it, not retracted as wrong.
+- **Two previously undocumented bypasses of existing throttles,
+  found by auditing every route in `app/api/`, not just the
+  dashboard.** `app/api/payment_orders.py`'s session-authenticated
+  order API (always mounted, pre-dating the merchant API's own) and
+  the dashboard's `create_order_view`/`create_checkout_view` all
+  called `create_payment_order_idempotent`/`create_checkout_session`
+  directly, bypassing `enforce_order_create_limits`/
+  `enforce_checkout_create_limits` entirely -- those are enforced
+  only in `merchant_api.py`'s own route handlers, never inside the
+  shared service. Fixed by calling the SAME functions from the new
+  call sites, keyed by the signed-in user instead of an API
+  credential, sharing the SAME organization-level bucket regardless
+  of channel (order/checkout creation is a cost problem, not a
+  money-moving one). No new scope, no new migration for this part.
+  `app/api/payments.py`'s session-authenticated payment-initiation
+  route (`initiate_payment_api`, sandbox-gated) had no limiter of
+  any kind on a route that calls the provider directly; it and its
+  three sibling routes (order-with-attempts read, one-attempt read,
+  attempt-synchronize) now carry `session_payment_org`/
+  `session_payment_actor` (30/15 per minute) and `session_read_org`/
+  `session_read_actor` respectively.
+- **Carding resistance, narrowed, not closed.** Razorpay's own
+  published guidance and the OWASP Bot Management and Anti-
+  Automation Cheat Sheet both independently name the same signal:
+  repeated provider declines within a short window, counted
+  regardless of which stored instrument was tried. PayFlow did not
+  count declines specifically -- every existing checkout bucket
+  counted requests, not outcomes. A new scope,
+  `checkout_decline_org` (10-minute window, ceiling 20), is written
+  by `record_payment_decline` only for a *definite* decline
+  (`InitiationOutcome.DECLINED`, never an ambiguous or unresolved
+  outcome) from either the hosted checkout's pay route or the
+  session-authenticated one, and measured -- not written -- by
+  `enforce_checkout_create_limits` and `enforce_session_payment_
+  limits`, so a decline cluster against one tenant tightens new
+  checkout-session creation and new session-initiated payments for
+  it, the same "refusal bucket raises the ceiling's own alarm"
+  shape `order_denied` already uses. This does **not** close G29's
+  carding item: OWASP API6:2023's own answer (device fingerprinting,
+  CAPTCHA, non-human pattern analysis) remains unbuilt, and no raw
+  card data is collected or needed for this signal.
+- **Global cross-tenant burst protection remains OPEN**, now with a
+  structured comparison (Postgres today vs. Redis vs. edge/WAF)
+  across cross-instance correctness, atomicity, DB load, storage,
+  clock skew, hot-key behaviour, failover and cost, and an explicit
+  disclosure that Hyperswitch -- a comparable production
+  orchestrator -- ships a flat, platform-wide default (not evidence
+  of *how* to build one safely on PayFlow's own stack, since its
+  backing store could not be confirmed without a page-fetch tool).
+  Redis and an edge/WAF layer were each evaluated and explicitly
+  **not** introduced this phase: both require infrastructure this
+  project has not budgeted, and an edge layer is additionally
+  blocked on the same G2 hosting decision that blocks G30 below. See
+  `PHASE_7G_25_RESEARCH_AND_PLAN.md` §4.2 for the full table and the
+  cost disclosure for the product owner.
+
+**What is STILL not covered, after Phase 7G.25:**
+
+- **Global cross-tenant burst protection.** Unchanged; requires a
+  product-owner infrastructure decision (§4.2 above).
+- **Device-level carding detection** (fingerprinting, CAPTCHA,
+  non-human pattern analysis -- OWASP API6:2023's actual answer).
+  Deliberately not built, for the reason recorded every phase that
+  has reached this item: "half-building one is worse than naming
+  the gap."
+- **`/health/*`.** Unchanged, and correctly so.
+- API-key management (`merchant_credentials.py`'s create/rotate/
+  revoke, and the dashboard's own forms for the same) remains
+  audited and exempted: bounded by `MAX_ACTIVE_CREDENTIALS_PER_
+  ORGANIZATION = 25`, session-authenticated and CSRF-protected, and
+  not named in G29's remaining-items list. Recorded as a candidate
+  for a future phase if evidence of abuse emerges, not a gap closed
+  silently by omission.
+
 #### G30. The hosted checkout shares an origin with the dashboard — NOT IMPLEMENTED
 
 **Added 2026-11-28 (Phase 7G.16).** `/checkout/{token}` and

@@ -101,6 +101,16 @@ tenant_dashboard_widen_migration = _load(
     "3fa06a73e476_widen_request_throttle_dashboard_refund.py"
 )
 
+# Phase 7G.25 widened the tenant-scoped CHECK a fourth time, for
+# the dashboard/session read protection, session-authenticated
+# payment initiation, and card-testing resistance. This is the
+# authority for the current, post-7G.25 set; every tenant
+# migration above is history and still names what it always
+# named.
+tenant_session_widen_migration = _load(
+    "1cf9e4df2da2_widen_request_throttle_session_surfaces.py"
+)
+
 
 # ---------------------------------------------------------------
 # A. The vocabularies, three ways
@@ -112,16 +122,22 @@ def test_the_tenant_vocabulary_agrees_three_ways():
 
     assert TENANT_SCOPES == rate_scopes.TENANT_SCOPES
     assert TENANT_SCOPES == TENANT_TABLE_SCOPES
-    assert TENANT_SCOPES == tenant_dashboard_widen_migration.NEW_SCOPES
+    assert TENANT_SCOPES == tenant_session_widen_migration.NEW_SCOPES
 
     # Phase 7G.19's own widening still names exactly what it did;
-    # Phase 7G.21's delta over it is exactly the two it added, and
-    # Phase 7G.24's delta over 7G.21 is exactly its own two.
+    # Phase 7G.21's delta over it is exactly the two it added,
+    # Phase 7G.24's delta over 7G.21 is exactly its own two, and
+    # Phase 7G.25's delta over 7G.24 is exactly its own five.
     assert set(TENANT_SCOPES) - set(tenant_migration.NEW_SCOPES) == {
+        "checkout_decline_org",
         "dashboard_refund_actor",
         "dashboard_refund_org",
         "merchant_read_actor",
         "merchant_read_org",
+        "session_payment_actor",
+        "session_payment_org",
+        "session_read_actor",
+        "session_read_org",
     }
     assert (
         tenant_migration.NEW_SCOPES
@@ -130,6 +146,10 @@ def test_the_tenant_vocabulary_agrees_three_ways():
     assert (
         tenant_widen_migration.NEW_SCOPES
         == tenant_dashboard_widen_migration.PREVIOUS_SCOPES
+    )
+    assert (
+        tenant_dashboard_widen_migration.NEW_SCOPES
+        == tenant_session_widen_migration.PREVIOUS_SCOPES
     )
 
 
@@ -156,6 +176,7 @@ def test_the_tenant_vocabulary_is_spelled_out_once():
         "checkout_create_actor",
         "checkout_create_order",
         "checkout_create_org",
+        "checkout_decline_org",
         "checkout_request_session",
         "dashboard_refund_actor",
         "dashboard_refund_org",
@@ -168,6 +189,10 @@ def test_the_tenant_vocabulary_is_spelled_out_once():
         "refund_denied",
         "refund_org",
         "refund_payment",
+        "session_payment_actor",
+        "session_payment_org",
+        "session_read_actor",
+        "session_read_org",
     )
 
 
@@ -323,7 +348,11 @@ def test_every_new_scope_has_a_default():
         SCOPE_CHECKOUT_UNRESOLVED,
     } | set(rate_scopes.IDENTITY_SOURCE_SCOPES) | set(
         rate_scopes.MERCHANT_READ_SCOPES
-    ) | set(rate_scopes.DASHBOARD_REFUND_SCOPES)
+    ) | set(rate_scopes.DASHBOARD_REFUND_SCOPES) | set(
+        rate_scopes.SESSION_READ_SCOPES
+    ) | set(rate_scopes.SESSION_PAYMENT_SCOPES) | set(
+        rate_scopes.CHECKOUT_DECLINE_SCOPES
+    )
 
     assert set(DEFAULTS_BY_SCOPE) == expected
 

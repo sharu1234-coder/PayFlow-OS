@@ -638,6 +638,17 @@ SURFACE_THROTTLE = counter(
             # creation is already covered by `request_refund`'s
             # own internal throttle regardless of channel.
             "dashboard_refund",
+            # Phase 7G.25, gap G29's "dashboard read protection"
+            # item. Every GET the dashboard's HTML surface and the
+            # session-authenticated JSON routers share, plus
+            # attempt-synchronization (verified-evidence-only, no
+            # provider call).
+            "session_read",
+            # Phase 7G.25. `payments.py`'s session-authenticated
+            # payment initiation, the one way to call
+            # `initiate_provider_payment` outside the hosted
+            # checkout.
+            "session_payment",
         ),
         "decision": (
             # Admitted.

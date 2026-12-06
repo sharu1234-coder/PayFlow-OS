@@ -105,6 +105,7 @@ from app.services.surface_throttle import (
     enforce_checkout_request_limit,
     enforce_checkout_source_limit,
     record_checkout_unresolved,
+    record_payment_decline,
 )
 from app.services.checkout_sessions import (
     CheckoutAccessDenied,
@@ -1102,11 +1103,37 @@ def checkout_pay_route(
         attempt_id=receipt.attempt_id,
     )
 
+    if receipt.outcome is InitiationOutcome.DECLINED:
+        # Phase 7G.25, card-testing resistance. A definite decline
+        # only -- never an ambiguous or unresolved outcome, which
+        # does not reach this line (it raises
+        # `InitiationRequiresReconciliation` above instead).
+        _record_payment_decline(db, resolved.organization_id)
+
     metrics.CHECKOUT_PAYMENTS.increment(
         outcome=_payment_outcome_label(receipt)
     )
 
     return _render_resolved(db, token=token, resolved=resolved)
+
+
+def _record_payment_decline(
+    db: Session, organization_id: uuid.UUID
+) -> None:
+    """Count one definite decline, then commit it.
+
+    Separate from the initiation's own transaction handling
+    because that is already committed (and closing the session,
+    just above, already committed or rolled back on its own) by
+    the time this runs. Swallows its own failure: the payment
+    outcome is already decided and already being rendered.
+    """
+
+    try:
+        record_payment_decline(db, organization_id=organization_id)
+        db.commit()
+    except Exception:
+        db.rollback()
 
 
 def _payment_outcome_label(receipt) -> str:

@@ -115,6 +115,28 @@ def harness(monkeypatch):
         authorize,
     )
 
+    # Phase 7G.25, gap G29. These handlers now also call
+    # `enforce_order_create_limits`/`enforce_session_read_limits`,
+    # which issue real SQL (an advisory lock, a sliding-window
+    # read and write) against a real PostgreSQL connection --
+    # `FakeSession` has no `execute` method, because this file's
+    # whole point is testing the HTTP boundary without one. Real
+    # throttle behaviour against a real database is
+    # `test_surface_throttle_postgres.py`'s responsibility, not
+    # this file's; these are no-ops here, the same reason
+    # `authorize_organization_action` just above is faked rather
+    # than exercised for real.
+    monkeypatch.setattr(
+        payment_api,
+        "enforce_order_create_limits",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        payment_api,
+        "enforce_session_read_limits",
+        lambda *args, **kwargs: None,
+    )
+
     # Focused HTTP handler tests. Actual cookie and CSRF
     # enforcement will also be tested at the integration level.
     app.dependency_overrides[get_db] = lambda: db

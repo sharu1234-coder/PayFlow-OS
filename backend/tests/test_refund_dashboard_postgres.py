@@ -141,6 +141,13 @@ def refund_dashboard_settings():
         # share one tenant's owner session.
         dashboard_refund_org_rate_ceiling=10_000,
         dashboard_refund_actor_rate_ceiling=10_000,
+        # Phase 7G.25. `order_view` (and every other dashboard
+        # read `_paid_order` touches) now also calls
+        # `enforce_session_read_limits`. New this phase and
+        # nothing here deliberately fills it, so it is raised
+        # generously for the same reason as the pair above.
+        session_read_org_rate_ceiling=10_000,
+        session_read_actor_rate_ceiling=10_000,
     )
 
     originals = {}

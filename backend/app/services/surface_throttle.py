@@ -125,6 +125,7 @@ from app.payments.surface_rate_policy import (
     SCOPE_CHECKOUT_REQUEST_SESSION,
     SCOPE_CHECKOUT_SOURCE,
     SCOPE_CHECKOUT_UNRESOLVED,
+    SCOPE_CHECKOUT_DECLINE_ORG,
     SCOPE_DASHBOARD_REFUND_ACTOR,
     SCOPE_DASHBOARD_REFUND_ORG,
     SCOPE_MERCHANT_READ_ACTOR,
@@ -134,6 +135,10 @@ from app.payments.surface_rate_policy import (
     SCOPE_ORDER_ORG,
     SCOPE_REGISTER_SOURCE,
     SCOPE_RESEND_VERIFICATION_SOURCE,
+    SCOPE_SESSION_PAYMENT_ACTOR,
+    SCOPE_SESSION_PAYMENT_ORG,
+    SCOPE_SESSION_READ_ACTOR,
+    SCOPE_SESSION_READ_ORG,
     SCOPE_VERIFY_EMAIL_SOURCE,
     TENANT_SCOPES,
     ScopeObservation,
@@ -163,6 +168,9 @@ __all__ = [
     "record_order_denial",
     "enforce_merchant_read_limits",
     "enforce_dashboard_refund_limits",
+    "enforce_session_read_limits",
+    "enforce_session_payment_limits",
+    "record_payment_decline",
     "enforce_checkout_create_limits",
     "enforce_checkout_request_limit",
     "enforce_checkout_source_limit",
@@ -702,6 +710,194 @@ def enforce_dashboard_refund_limits(
 
 
 # ---------------------------------------------------------------
+# The session-authenticated surfaces, Phase 7G.25
+# ---------------------------------------------------------------
+#
+# `payment_orders.py` and `payments.py` share the dashboard's own
+# `require_user` identity model -- a signed-in browser session,
+# never an API key, never a checkout token -- and were found during
+# this phase's G29 audit exposing the exact operations the dashboard
+# and the merchant API already throttle, with no limiter at all.
+
+SURFACE_SESSION_READ = "session_read"
+
+
+def enforce_session_read_limits(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    actor_subject: str,
+    settings=None,
+    now: datetime | None = None,
+) -> None:
+    """Admit one call to a session-authenticated read route, or
+    refuse it.
+
+    Shares one pair of buckets across every GET the dashboard's
+    HTML surface exposes (the order list, one order, the refund
+    list, the checkout list, the API-key list, the webhook-
+    delivery list, the activity log), plus `payment_orders.py`'s
+    one-order read, plus `payments.py`'s order-with-attempts read,
+    one-attempt read, and attempt-synchronize (verified-evidence-
+    only, no provider call -- the same criterion
+    :func:`enforce_dashboard_refund_limits` already uses to justify
+    sharing a pair rather than building a second one). One pair
+    rather than one per route, for the same reason
+    :func:`enforce_merchant_read_limits` shares one pair across six
+    API routes: the threat is aggregate read cost across a surface,
+    not any one route, so moving between routes must not multiply a
+    caller's effective ceiling.
+
+    **Commits**, and therefore ends any tenant binding the caller
+    held. The caller must re-bind, or call a service that binds for
+    itself -- every route this guards already does, through the
+    read it performs afterwards.
+
+    Runs after authorization, for the same reason
+    :func:`enforce_order_create_limits` does.
+    """
+
+    settings = settings if settings is not None else get_settings()
+
+    if not _enabled(settings, "session_read_rate_limit_enabled"):
+        _disabled(SURFACE_SESSION_READ)
+        return
+
+    _validate_subject(actor_subject, "actor_subject")
+
+    _enforce_tenant_scoped(
+        db,
+        surface=SURFACE_SESSION_READ,
+        organization_id=organization_id,
+        subjects={
+            SCOPE_SESSION_READ_ORG: str(organization_id).lower(),
+            SCOPE_SESSION_READ_ACTOR: actor_subject.lower(),
+        },
+        counted=(SCOPE_SESSION_READ_ORG, SCOPE_SESSION_READ_ACTOR),
+        settings=settings,
+        now=now,
+    )
+
+
+SURFACE_SESSION_PAYMENT = "session_payment"
+
+
+def enforce_session_payment_limits(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    actor_subject: str,
+    settings=None,
+    now: datetime | None = None,
+) -> None:
+    """Admit one session-authenticated payment initiation, or
+    refuse it.
+
+    Guards `payments.py`'s `initiate_payment_api`, the one way to
+    call `initiate_provider_payment` outside the hosted checkout.
+    Unlike the checkout's own pay route -- guarded by
+    :func:`enforce_checkout_request_limit`'s per-session tier --
+    this route enforced nothing at all before this phase.
+
+    Also measures ``checkout_decline_org`` (see
+    :func:`record_payment_decline`): once this tenant's recent
+    provider declines cluster, new session-initiated payments
+    tighten here too, not only new checkout-session creation.
+
+    **Commits**, and therefore ends any tenant binding the caller
+    held. The caller must re-bind, or call a service that binds for
+    itself -- `initiate_provider_payment` already does.
+
+    Runs after authorization, for the same reason
+    :func:`enforce_order_create_limits` does.
+    """
+
+    settings = settings if settings is not None else get_settings()
+
+    if not _enabled(settings, "session_payment_rate_limit_enabled"):
+        _disabled(SURFACE_SESSION_PAYMENT)
+        return
+
+    _validate_subject(actor_subject, "actor_subject")
+
+    _enforce_tenant_scoped(
+        db,
+        surface=SURFACE_SESSION_PAYMENT,
+        organization_id=organization_id,
+        subjects={
+            SCOPE_SESSION_PAYMENT_ORG: str(organization_id).lower(),
+            SCOPE_SESSION_PAYMENT_ACTOR: actor_subject.lower(),
+            SCOPE_CHECKOUT_DECLINE_ORG: str(organization_id).lower(),
+        },
+        counted=(
+            SCOPE_SESSION_PAYMENT_ORG,
+            SCOPE_SESSION_PAYMENT_ACTOR,
+        ),
+        settings=settings,
+        now=now,
+    )
+
+
+def record_payment_decline(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    settings=None,
+) -> None:
+    """Count one definite provider decline against the card-
+    testing-resistance bucket.
+
+    Call this only for ``InitiationOutcome.DECLINED`` -- a
+    *definite* refusal, never an ambiguous or unresolved outcome.
+    An ambiguous outcome raises ``InitiationRequiresReconciliation``
+    instead of returning a receipt, so this function is never
+    reachable from one.
+
+    Does **not** commit: the caller owns its own transaction
+    boundary, the same contract :func:`record_order_denial` uses.
+
+    A failure here is swallowed rather than raised. The payment
+    outcome is already decided and already being told to the
+    caller; turning a counter write into a second, different
+    failure would replace a precise answer with a vague one. The
+    miss is surfaced as a metric instead.
+    """
+
+    settings = settings if settings is not None else get_settings()
+
+    if not _enabled(settings, "checkout_decline_tracking_enabled"):
+        return
+
+    subject = str(organization_id).lower()
+
+    try:
+        bind_tenant(db, organization_id)
+
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": lock_key(SCOPE_CHECKOUT_DECLINE_ORG, subject)},
+        )
+
+        record_attempt(
+            db,
+            organization_id=organization_id,
+            scope=SCOPE_CHECKOUT_DECLINE_ORG,
+            subject=subject,
+        )
+
+    except SQLAlchemyError:
+        metrics.SURFACE_THROTTLE.increment(
+            surface=SURFACE_CHECKOUT_CREATE, decision="unavailable"
+        )
+
+        log_event(
+            logger,
+            "surface_throttle.decline_not_counted",
+            rate_surface=SURFACE_CHECKOUT_CREATE,
+        )
+
+
+# ---------------------------------------------------------------
 # Checkout-session creation
 # ---------------------------------------------------------------
 
@@ -728,6 +924,12 @@ def enforce_checkout_create_limits(
     at. That behaviour now requires explicit intent, which closes
     the hole properly; this ceiling remains as the bound on how
     often a link can be re-minted at all.
+
+    **Phase 7G.25.** Also measures ``checkout_decline_org`` (see
+    :func:`record_payment_decline`), card-testing resistance: once
+    this tenant's recent provider declines cluster, new checkout
+    sessions for it tighten too, regardless of the three ceilings
+    above.
     """
 
     settings = settings if settings is not None else get_settings()
@@ -749,6 +951,7 @@ def enforce_checkout_create_limits(
             SCOPE_CHECKOUT_CREATE_ORG: str(organization_id).lower(),
             SCOPE_CHECKOUT_CREATE_ACTOR: actor_subject.lower(),
             SCOPE_CHECKOUT_CREATE_ORDER: str(order_id).lower(),
+            SCOPE_CHECKOUT_DECLINE_ORG: str(organization_id).lower(),
         },
         counted=CHECKOUT_CREATE_SCOPES,
         settings=settings,

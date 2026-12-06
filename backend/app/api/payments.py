@@ -77,7 +77,10 @@ from sqlalchemy.orm import Session
 
 from app.api.csrf_dependencies import require_authenticated_csrf
 from app.api.dependencies import get_db
-from app.api.organizations import require_user
+from app.api.organizations import (
+    authorize_organization_action,
+    require_user,
+)
 from app.core import metrics
 from app.core.config import get_settings
 from app.models import User
@@ -108,6 +111,13 @@ from app.services.provider_event_processing import (
     ProcessingNotEnabled,
     ProcessingReceipt,
     synchronize_payment_attempt,
+)
+from app.services.surface_throttle import (
+    RequestRateLimited,
+    RequestThrottleUnavailable,
+    enforce_session_payment_limits,
+    enforce_session_read_limits,
+    record_payment_decline,
 )
 
 
@@ -218,6 +228,28 @@ def _require_identifier(*values: uuid.UUID) -> None:
                 ),
                 detail="Invalid payment identifier",
             )
+
+
+def _record_payment_decline(
+    db: Session, organization_id: uuid.UUID
+) -> None:
+    """Count one definite decline, then commit it.
+
+    Phase 7G.25, card-testing resistance. Separate from the
+    initiation's own transaction handling because that is already
+    committed by the time this runs: the counter row must be
+    written and committed on its own, the same reasoning
+    `_record_order_denial` in `merchant_api.py` uses.
+
+    Swallows its own failure. The payment outcome is already
+    decided and already being returned to the caller.
+    """
+
+    try:
+        record_payment_decline(db, organization_id=organization_id)
+        db.commit()
+    except Exception:
+        db.rollback()
 
 
 def _attempt_response(view: AttemptStatusView) -> AttemptResponse:
@@ -337,6 +369,67 @@ def initiate_payment_api(
     _require_development()
     _require_identifier(organization_id, order_id)
 
+    # Phase 7G.25, gap G29. `initiate_provider_payment` proves
+    # authorization itself, inside phase one, so there is no
+    # separable pre-check exposed the way `create_payment_order_
+    # api` has in `authorize_organization_action`. Checked here
+    # anyway, with the SAME permission string
+    # (`payment_initiation.INITIATE_PERMISSION`), reusing the
+    # existing organization-RBAC check rather than a new one, so
+    # the throttle below is never keyed on an organization this
+    # caller has not already been shown to belong to -- the same
+    # reasoning every other enforce call site in this system
+    # follows. Folded into the same flat 404
+    # `InitiationAccessDenied`/`InitiationOrderNotFound` already
+    # produce below, so a caller cannot distinguish "no
+    # permission" from "not found" by status code, preserving this
+    # module's own documented error-shaping policy.
+    try:
+        authorize_organization_action(
+            db,
+            user.id,
+            organization_id,
+            "payments.create",
+        )
+
+    except HTTPException:
+        db.rollback()
+
+        metrics.PAYMENT_INITIATIONS.increment(outcome="denied")
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment order not found",
+        ) from None
+
+    try:
+        enforce_session_payment_limits(
+            db,
+            organization_id=organization_id,
+            actor_subject=str(user.id),
+        )
+
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many payment initiations just now",
+            headers={
+                "Retry-After": str(
+                    max(1, int(limited.retry_after_seconds))
+                )
+            },
+        ) from None
+
+    except RequestThrottleUnavailable:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Payment initiation is unavailable",
+        ) from None
+
     try:
         receipt = initiate_provider_payment(
             db,
@@ -444,6 +537,8 @@ def initiate_payment_api(
     elif receipt.outcome is InitiationOutcome.DECLINED:
         response.status_code = status.HTTP_402_PAYMENT_REQUIRED
 
+        _record_payment_decline(db, organization_id)
+
     return InitiationResponse(
         outcome=receipt.outcome.value,
         organization_id=receipt.organization_id,
@@ -496,6 +591,58 @@ def synchronize_attempt_api(
     _no_store(response)
     _require_development()
     _require_identifier(organization_id, attempt_id)
+
+    # Phase 7G.25, gap G29's "dashboard read protection" item.
+    # `synchronize_payment_attempt` authorizes itself, inside its
+    # own call, with no separable pre-check. Checked here with the
+    # same permission (`provider_event_processing.
+    # SYNCHRONIZE_PERMISSION`) so the shared read throttle below is
+    # never keyed on an organization this caller has not already
+    # been shown to belong to. Folded into this route's own flat
+    # 404, the same reasoning `initiate_payment_api` uses.
+    try:
+        authorize_organization_action(
+            db,
+            user.id,
+            organization_id,
+            "payments.read",
+        )
+
+    except HTTPException:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment attempt not found",
+        ) from None
+
+    try:
+        enforce_session_read_limits(
+            db,
+            organization_id=organization_id,
+            actor_subject=str(user.id),
+        )
+
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests just now",
+            headers={
+                "Retry-After": str(
+                    max(1, int(limited.retry_after_seconds))
+                )
+            },
+        ) from None
+
+    except RequestThrottleUnavailable:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Payment storage is temporarily unavailable",
+        ) from None
 
     try:
         receipt = synchronize_payment_attempt(
@@ -580,13 +727,35 @@ def read_attempt_api(
     _require_development()
     _require_identifier(organization_id, attempt_id)
 
+    # Phase 7G.25, gap G29's "dashboard read protection" item. See
+    # `synchronize_attempt_api`'s own comment for why this pre-
+    # check and the reasoning behind folding it into the same 404.
     try:
+        authorize_organization_action(
+            db,
+            user.id,
+            organization_id,
+            "payments.read",
+        )
+
+        enforce_session_read_limits(
+            db,
+            organization_id=organization_id,
+            actor_subject=str(user.id),
+        )
+
         view = read_payment_attempt(
             db,
             actor_user_id=user.id,
             organization_id=organization_id,
             attempt_id=attempt_id,
         )
+
+    except HTTPException:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment attempt not found",
+        ) from None
 
     except (
         PaymentStatusAccessDenied,
@@ -597,7 +766,18 @@ def read_attempt_api(
             detail="Payment attempt not found",
         ) from None
 
-    except PaymentStatusUnavailable:
+    except RequestRateLimited as limited:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests just now",
+            headers={
+                "Retry-After": str(
+                    max(1, int(limited.retry_after_seconds))
+                )
+            },
+        ) from None
+
+    except (RequestThrottleUnavailable, PaymentStatusUnavailable):
         metrics.INTERNAL_ERRORS.increment(
             component="payment_attempt"
         )
@@ -648,13 +828,35 @@ def read_order_payments_api(
     _require_development()
     _require_identifier(organization_id, order_id)
 
+    # Phase 7G.25, gap G29's "dashboard read protection" item. See
+    # `synchronize_attempt_api`'s own comment for why this pre-
+    # check and the reasoning behind folding it into the same 404.
     try:
+        authorize_organization_action(
+            db,
+            user.id,
+            organization_id,
+            "payments.read",
+        )
+
+        enforce_session_read_limits(
+            db,
+            organization_id=organization_id,
+            actor_subject=str(user.id),
+        )
+
         view = read_payment_order(
             db,
             actor_user_id=user.id,
             organization_id=organization_id,
             order_id=order_id,
         )
+
+    except HTTPException:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment order not found",
+        ) from None
 
     except (
         PaymentStatusAccessDenied,
@@ -665,7 +867,18 @@ def read_order_payments_api(
             detail="Payment order not found",
         ) from None
 
-    except PaymentStatusUnavailable:
+    except RequestRateLimited as limited:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests just now",
+            headers={
+                "Retry-After": str(
+                    max(1, int(limited.retry_after_seconds))
+                )
+            },
+        ) from None
+
+    except (RequestThrottleUnavailable, PaymentStatusUnavailable):
         metrics.INTERNAL_ERRORS.increment(
             component="payment_order"
         )

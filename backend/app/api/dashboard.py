@@ -181,7 +181,10 @@ from app.services.session_csrf import (
 from app.services.surface_throttle import (
     RequestRateLimited,
     RequestThrottleUnavailable,
+    enforce_checkout_create_limits,
     enforce_dashboard_refund_limits,
+    enforce_order_create_limits,
+    enforce_session_read_limits,
 )
 from app.web import dashboard_pages as pages
 from app.web.layout import apply_security_headers
@@ -217,6 +220,51 @@ def _html(markup, *, code: int = 200) -> HTMLResponse:
     response = HTMLResponse(content=str(markup), status_code=code)
 
     apply_security_headers(response)
+
+    return response
+
+
+def _guard_session_read(
+    db: Session, *, organization_id: uuid.UUID, user: User
+) -> None:
+    """Admit one dashboard read, or raise.
+
+    Phase 7G.25, gap G29's "dashboard read protection" item. One
+    pair of buckets shared across every read route in this module
+    -- see `enforce_session_read_limits`. Raises
+    `RequestRateLimited` or `RequestThrottleUnavailable` exactly as
+    that function does; every call site catches both alongside its
+    own domain exceptions, in the same `try`.
+
+    Call this after `_organization` has already proven the caller
+    may act for this tenant, and before any read the caller would
+    otherwise have paid for.
+    """
+
+    enforce_session_read_limits(
+        db,
+        organization_id=organization_id,
+        actor_subject=str(user.id),
+    )
+
+
+def _throttled(limited: RequestRateLimited) -> Response:
+    """The shared 429 page for a throttled dashboard read.
+
+    Generic rather than page-specific: the point of refusing here
+    is to avoid the read the page would otherwise have paid for, so
+    there is no order, list or key to describe in the message.
+    """
+
+    response = _html(
+        "<p>Too many requests just now. Wait a moment and try "
+        "again.</p>",
+        code=status.HTTP_429_TOO_MANY_REQUESTS,
+    )
+
+    response.headers["Retry-After"] = str(
+        max(1, int(limited.retry_after_seconds))
+    )
 
     return response
 
@@ -492,6 +540,10 @@ def payments_view(
     try:
         name = _organization(db, user, organization_id)
 
+        _guard_session_read(
+            db, organization_id=organization_id, user=user
+        )
+
         orders = list_orders(
             db,
             actor_user_id=user.id,
@@ -507,7 +559,16 @@ def payments_view(
             detail="Not found",
         ) from None
 
-    except (OverviewUnavailable, SQLAlchemyError):
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        return _throttled(limited)
+
+    except (
+        RequestThrottleUnavailable,
+        OverviewUnavailable,
+        SQLAlchemyError,
+    ):
         db.rollback()
 
         metrics.DATABASE_FAILURES.increment(
@@ -660,6 +721,47 @@ def create_order_view(
             "That order reference is not in an accepted shape. "
             "Use letters, digits and . _ : - only.",
         )
+
+    # Phase 7G.25, gap G29. The same throttle
+    # `create_order_api` enforces on the merchant API, keyed here
+    # by this signed-in user instead of an API credential. Before
+    # the idempotent replay lookup, so a replay consumes capacity
+    # -- see `create_order_api`'s own comment for why. One shared
+    # bucket per organization regardless of channel: order
+    # creation is a cost problem, not a money-moving one, so a
+    # merchant mixing dashboard and API traffic draws from one
+    # ceiling rather than two.
+    try:
+        enforce_order_create_limits(
+            db,
+            organization_id=organization_id,
+            actor_subject=str(user.id),
+        )
+
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        response = _again(
+            organization_id,
+            name,
+            session_token,
+            "Too many orders created just now. Wait a moment "
+            "and try again.",
+        )
+
+        response.headers["Retry-After"] = str(
+            max(1, int(limited.retry_after_seconds))
+        )
+
+        return response
+
+    except RequestThrottleUnavailable:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
 
     try:
         result = create_payment_order_idempotent(
@@ -966,6 +1068,10 @@ def order_view(
     try:
         name = _organization(db, user, organization_id)
 
+        _guard_session_read(
+            db, organization_id=organization_id, user=user
+        )
+
         response = _order_response(
             db,
             user=user,
@@ -988,7 +1094,13 @@ def order_view(
             detail="Not found",
         ) from None
 
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        return _throttled(limited)
+
     except (
+        RequestThrottleUnavailable,
         PaymentStatusUnavailable,
         CheckoutUnavailable,
         SQLAlchemyError,
@@ -1061,6 +1173,41 @@ def create_checkout_view(
         "true",
         "1",
     )
+
+    # Phase 7G.25, gap G29. The same throttle
+    # `create_checkout_api` enforces on the merchant API, keyed
+    # here by this signed-in user instead of an API credential --
+    # one shared bucket per organization and per order regardless
+    # of channel, the same reasoning `create_order_view`'s own
+    # comment gives.
+    try:
+        enforce_checkout_create_limits(
+            db,
+            organization_id=organization_id,
+            actor_subject=str(user.id),
+            order_id=order_id,
+        )
+
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many checkout links created just now",
+            headers={
+                "Retry-After": str(
+                    max(1, int(limited.retry_after_seconds))
+                )
+            },
+        ) from None
+
+    except RequestThrottleUnavailable:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
 
     # Read before creating, so the confirmation page can name the
     # order the way the merchant named it. Tenant-scoped, and a
@@ -1656,13 +1803,22 @@ def refunds_view(
     try:
         name = _organization(db, user, organization_id)
 
+        _guard_session_read(
+            db, organization_id=organization_id, user=user
+        )
+
         refunds = list_refunds(
             db,
             organization_id=organization_id,
             limit=100,
         )
 
-    except SQLAlchemyError:
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        return _throttled(limited)
+
+    except (RequestThrottleUnavailable, SQLAlchemyError):
         db.rollback()
 
         metrics.DATABASE_FAILURES.increment(
@@ -1714,6 +1870,10 @@ def checkouts_view(
     try:
         name = _organization(db, user, organization_id)
 
+        _guard_session_read(
+            db, organization_id=organization_id, user=user
+        )
+
         sessions = list_checkout_sessions(
             db,
             principal=_principal(user),
@@ -1728,7 +1888,16 @@ def checkouts_view(
             detail="Not found",
         ) from None
 
-    except (CheckoutUnavailable, SQLAlchemyError):
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        return _throttled(limited)
+
+    except (
+        RequestThrottleUnavailable,
+        CheckoutUnavailable,
+        SQLAlchemyError,
+    ):
         db.rollback()
 
         raise HTTPException(
@@ -1791,6 +1960,24 @@ def api_keys_view(
     _require_enabled()
 
     name = _organization(db, user, organization_id)
+
+    try:
+        _guard_session_read(
+            db, organization_id=organization_id, user=user
+        )
+
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        return _throttled(limited)
+
+    except RequestThrottleUnavailable:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
 
     records = ()
 
@@ -2160,6 +2347,10 @@ def webhooks_view(
     try:
         name = _organization(db, user, organization_id)
 
+        _guard_session_read(
+            db, organization_id=organization_id, user=user
+        )
+
         endpoints = list_webhook_endpoints(
             db,
             actor_user_id=user.id,
@@ -2180,7 +2371,12 @@ def webhooks_view(
             detail="Not found",
         ) from None
 
-    except SQLAlchemyError:
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        return _throttled(limited)
+
+    except (RequestThrottleUnavailable, SQLAlchemyError):
         db.rollback()
 
         raise HTTPException(
@@ -2241,6 +2437,10 @@ def activity_view(
     try:
         name = _organization(db, user, organization_id)
 
+        _guard_session_read(
+            db, organization_id=organization_id, user=user
+        )
+
         events = list_events(
             db,
             actor_user_id=user.id,
@@ -2256,7 +2456,12 @@ def activity_view(
             detail="Not found",
         ) from None
 
-    except SQLAlchemyError:
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        return _throttled(limited)
+
+    except (RequestThrottleUnavailable, SQLAlchemyError):
         db.rollback()
 
         raise HTTPException(

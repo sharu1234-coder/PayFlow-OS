@@ -97,11 +97,22 @@ WIDEN_MIGRATION = "b4d7f29a63e8_widen_request_throttle_read_scopes.py"
 widen_migration = load_migration(WIDEN_MIGRATION)
 
 # Phase 7G.24 widened this CHECK a third time, for the dashboard's
-# refund-synchronize route. The authority for the current set.
+# refund-synchronize route. Not the authority for the current set
+# any more -- see SESSION_WIDEN_MIGRATION below -- but still
+# history and still names what it always named.
 DASHBOARD_WIDEN_MIGRATION = (
     "3fa06a73e476_widen_request_throttle_dashboard_refund.py"
 )
 dashboard_widen_migration = load_migration(DASHBOARD_WIDEN_MIGRATION)
+
+# Phase 7G.25 widened this CHECK a fourth time, for dashboard/
+# session read protection, session-authenticated payment
+# initiation, and card-testing resistance. The authority for the
+# current set.
+SESSION_WIDEN_MIGRATION = (
+    "1cf9e4df2da2_widen_request_throttle_session_surfaces.py"
+)
+session_widen_migration = load_migration(SESSION_WIDEN_MIGRATION)
 
 
 def _observations(**counts):
@@ -413,13 +424,17 @@ def test_the_scope_vocabulary_is_identical_everywhere():
 
     # And the table admits exactly what its most recent widening
     # migration does.
-    assert TABLE_SCOPES == dashboard_widen_migration.NEW_SCOPES
+    assert TABLE_SCOPES == session_widen_migration.NEW_SCOPES
     assert (
         rename_migration.NEW_SCOPES == widen_migration.PREVIOUS_SCOPES
     )
     assert (
         widen_migration.NEW_SCOPES
         == dashboard_widen_migration.PREVIOUS_SCOPES
+    )
+    assert (
+        dashboard_widen_migration.NEW_SCOPES
+        == session_widen_migration.PREVIOUS_SCOPES
     )
 
     # The historical migration still names only the four, and is

@@ -75,15 +75,23 @@ __all__ = [
     "SCOPE_MERCHANT_READ_ACTOR",
     "SCOPE_DASHBOARD_REFUND_ORG",
     "SCOPE_DASHBOARD_REFUND_ACTOR",
+    "SCOPE_SESSION_READ_ORG",
+    "SCOPE_SESSION_READ_ACTOR",
+    "SCOPE_SESSION_PAYMENT_ORG",
+    "SCOPE_SESSION_PAYMENT_ACTOR",
+    "SCOPE_CHECKOUT_DECLINE_ORG",
     "REFUND_SCOPES",
     "ORDER_SCOPES",
     "CHECKOUT_CREATE_SCOPES",
     "CHECKOUT_REQUEST_SCOPES",
     "CHECKOUT_SOURCE_SCOPES",
+    "CHECKOUT_DECLINE_SCOPES",
     "LOGIN_SCOPES",
     "IDENTITY_SOURCE_SCOPES",
     "MERCHANT_READ_SCOPES",
     "DASHBOARD_REFUND_SCOPES",
+    "SESSION_READ_SCOPES",
+    "SESSION_PAYMENT_SCOPES",
     "TENANT_SCOPES",
     "SOURCE_SCOPES",
     "ALL_SCOPES",
@@ -245,6 +253,60 @@ SCOPE_DASHBOARD_REFUND_ACTOR = "dashboard_refund_actor"
 
 
 # ---------------------------------------------------------------
+# The session-authenticated surfaces, Phase 7G.25
+# ---------------------------------------------------------------
+#
+# Three distinct findings from this phase's G29 audit, all sharing
+# one identity model: `require_user` -- a signed-in browser session,
+# never an API key and never a checkout token. Two routers hold this
+# model besides the dashboard: `app/api/payment_orders.py` (an
+# earlier, always-mounted session JSON API predating the merchant
+# API's key-based one) and `app/api/payments.py` (the Phase 7G.15
+# provider-backed lifecycle API, sandbox-gated). Both expose the
+# exact operations the dashboard and the merchant API already
+# throttle, through the same `require_user` dependency the dashboard
+# uses, with no limiter of their own.
+#
+# Reads. The dashboard's own GET routes (order list, one order, the
+# refund list, the checkout list, the API-key list, the webhook-
+# delivery list, the activity log) plus `payment_orders.py`'s one
+# order read, plus `payments.py`'s order-with-attempts read, one-
+# attempt read, and attempt-synchronize (verified-evidence-only, no
+# provider call -- the exact criterion `SCOPE_DASHBOARD_REFUND_ORG`'s
+# own comment names for reuse) all share ONE pair, for the same
+# reason `SCOPE_MERCHANT_READ_ORG` shares one pair across six API
+# routes: the threat is aggregate read cost across a surface, not
+# any one route, so moving between routes must not multiply a
+# caller's effective ceiling.
+SCOPE_SESSION_READ_ORG = "session_read_org"
+SCOPE_SESSION_READ_ACTOR = "session_read_actor"
+
+# Payment initiation. `payments.py`'s `initiate_payment_api` is the
+# one way to call `initiate_provider_payment` outside the hosted
+# checkout, and unlike the checkout's own pay route -- guarded by
+# `SCOPE_CHECKOUT_REQUEST_SESSION` -- it enforced nothing at all.
+# This is money-moving, so it gets its own pair rather than joining
+# the read pair above, tighter than order/checkout-session creation
+# because this one actually calls the provider.
+SCOPE_SESSION_PAYMENT_ORG = "session_payment_org"
+SCOPE_SESSION_PAYMENT_ACTOR = "session_payment_actor"
+
+#: A whole tenant's recent provider-declined payment attempts
+#: (`InitiationOutcome.DECLINED` only -- a definite refusal, never
+#: an ambiguous or unresolved outcome). Measured, not counted, by
+#: `enforce_checkout_create_limits` and `enforce_session_payment_
+#: limits`: once declines cluster, new checkout sessions and new
+#: session-initiated payments for that tenant tighten, the same
+#: "refusal bucket raises the ceiling's own alarm" shape
+#: `SCOPE_ORDER_DENIED` already uses for 409 probing. Written only
+#: by `record_payment_decline`, called from the two routes that
+#: receive a definite decline outcome. This is a heuristic signal,
+#: not device fingerprinting or issuer-grade fraud detection --
+#: see `docs/security/PHASE_7G_25_RESEARCH_AND_PLAN.md`.
+SCOPE_CHECKOUT_DECLINE_ORG = "checkout_decline_org"
+
+
+# ---------------------------------------------------------------
 # Groups
 # ---------------------------------------------------------------
 
@@ -303,6 +365,16 @@ DASHBOARD_REFUND_SCOPES = tuple(
     )
 )
 
+SESSION_READ_SCOPES = tuple(
+    sorted((SCOPE_SESSION_READ_ORG, SCOPE_SESSION_READ_ACTOR))
+)
+
+SESSION_PAYMENT_SCOPES = tuple(
+    sorted((SCOPE_SESSION_PAYMENT_ORG, SCOPE_SESSION_PAYMENT_ACTOR))
+)
+
+CHECKOUT_DECLINE_SCOPES = (SCOPE_CHECKOUT_DECLINE_ORG,)
+
 
 #: Every scope ``payflow.request_throttle_attempts`` admits.
 TENANT_SCOPES = tuple(
@@ -313,6 +385,9 @@ TENANT_SCOPES = tuple(
         + CHECKOUT_REQUEST_SCOPES
         + MERCHANT_READ_SCOPES
         + DASHBOARD_REFUND_SCOPES
+        + SESSION_READ_SCOPES
+        + SESSION_PAYMENT_SCOPES
+        + CHECKOUT_DECLINE_SCOPES
     )
 )
 

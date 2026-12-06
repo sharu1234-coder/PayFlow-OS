@@ -219,6 +219,48 @@ class Settings(BaseSettings):
     dashboard_refund_actor_rate_window_seconds: int = 60
     dashboard_refund_actor_rate_ceiling: int = 150
 
+    # Phase 7G.25, gap G29's "dashboard read protection" item. One
+    # pair across every GET the dashboard's HTML surface and the
+    # two session-authenticated JSON routers (`payment_orders.py`,
+    # `payments.py`) expose through `require_user`. Sized like the
+    # merchant-read pair above: a signed-in session should be read
+    # no more cheaply, and no more expensively, than an API
+    # credential reading the same data.
+    session_read_rate_limit_enabled: bool = True
+
+    session_read_org_rate_window_seconds: int = 60
+    session_read_org_rate_ceiling: int = 300
+
+    session_read_actor_rate_window_seconds: int = 60
+    session_read_actor_rate_ceiling: int = 150
+
+    # Phase 7G.25. `payments.py`'s `initiate_payment_api`, the one
+    # way to call `initiate_provider_payment` outside the hosted
+    # checkout, had no limiter at all. Tighter than order/
+    # checkout-session creation because this one actually calls
+    # the provider.
+    session_payment_rate_limit_enabled: bool = True
+
+    session_payment_org_rate_window_seconds: int = 60
+    session_payment_org_rate_ceiling: int = 30
+
+    session_payment_actor_rate_window_seconds: int = 60
+    session_payment_actor_rate_ceiling: int = 15
+
+    # Phase 7G.25, card-testing resistance. Counts definite
+    # provider declines per tenant; measured by checkout-session
+    # creation and session-initiated payment initiation, written
+    # by neither alone -- see `record_payment_decline`. A ten-
+    # minute window with a generous ceiling, sized to stay clear
+    # of a real merchant's ordinary decline noise. Disabling this
+    # flag stops new declines from being counted; it does not
+    # remove the bucket from either enforcement call, which simply
+    # measures zero.
+    checkout_decline_tracking_enabled: bool = True
+
+    checkout_decline_org_rate_window_seconds: int = 600
+    checkout_decline_org_rate_ceiling: int = 20
+
     # Provider credential encryption keys and the webhook
     # verifier's database URLs are deliberately NOT declared
     # here. They live on VerifierSettings in

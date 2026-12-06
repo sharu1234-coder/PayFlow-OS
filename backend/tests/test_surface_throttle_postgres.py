@@ -53,6 +53,7 @@ from sqlalchemy.pool import NullPool
 from app.core.tenant_context import bind_tenant, require_tenant
 from app.payments.surface_rate_policy import (
     SCOPE_CHECKOUT_CREATE_ORDER,
+    SCOPE_CHECKOUT_DECLINE_ORG,
     SCOPE_CHECKOUT_REQUEST_SESSION,
     SCOPE_CHECKOUT_SOURCE,
     SCOPE_CHECKOUT_UNRESOLVED,
@@ -65,6 +66,10 @@ from app.payments.surface_rate_policy import (
     SCOPE_ORDER_ORG,
     SCOPE_REGISTER_SOURCE,
     SCOPE_RESEND_VERIFICATION_SOURCE,
+    SCOPE_SESSION_PAYMENT_ACTOR,
+    SCOPE_SESSION_PAYMENT_ORG,
+    SCOPE_SESSION_READ_ACTOR,
+    SCOPE_SESSION_READ_ORG,
     SCOPE_VERIFY_EMAIL_SOURCE,
     SOURCE_SCOPES,
     TENANT_SCOPES,
@@ -81,9 +86,12 @@ from app.services.surface_throttle import (
     enforce_order_create_limits,
     enforce_register_source_limit,
     enforce_resend_verification_source_limit,
+    enforce_session_payment_limits,
+    enforce_session_read_limits,
     enforce_verify_email_source_limit,
     record_checkout_unresolved,
     record_order_denial,
+    record_payment_decline,
     register_source_fingerprint,
     resend_verification_source_fingerprint,
     verify_email_source_fingerprint,
@@ -217,6 +225,9 @@ class Limits:
     identity_rate_limit_enabled = True
     merchant_read_rate_limit_enabled = True
     dashboard_refund_rate_limit_enabled = True
+    session_read_rate_limit_enabled = True
+    session_payment_rate_limit_enabled = True
+    checkout_decline_tracking_enabled = True
 
     def __init__(self, **ceilings):
         for scope in TENANT_SCOPES:
@@ -1607,3 +1618,400 @@ def test_dashboard_refund_switch_is_independent_of_merchant_read(
                 actor_subject="pf-sk-sbx-9999999999999999",
                 settings=read_limits,
             )
+
+
+# ---------------------------------------------------------------
+# I. Phase 7G.25: the dashboard/session read protection, session-
+#    authenticated payment initiation, and card-testing
+#    resistance (tenant tier).
+# ---------------------------------------------------------------
+
+
+def test_session_read_admits_exactly_its_ceiling(
+    runtime_engine, owner_engine, tenants
+):
+    limits = Limits(session_read_org=2)
+
+    with Session(runtime_engine) as session:
+        for _ in range(2):
+            enforce_session_read_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                settings=limits,
+            )
+
+        with pytest.raises(RequestRateLimited) as raised:
+            enforce_session_read_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                settings=limits,
+            )
+
+    assert raised.value.scope == SCOPE_SESSION_READ_ORG
+
+    with owner_engine.connect() as connection:
+        rows = _count(
+            connection,
+            TENANT_TABLE,
+            scope=SCOPE_SESSION_READ_ORG,
+            subject=str(tenants[0]).lower(),
+        )
+
+    assert rows == 3
+
+
+def test_session_read_actor_ceiling_is_independent_of_org(
+    runtime_engine, tenants
+):
+    """The unit of compromise is a session, not the account."""
+
+    actor = str(uuid.uuid4())
+    limits = Limits(session_read_actor=1)
+
+    with Session(runtime_engine) as session:
+        enforce_session_read_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject=actor,
+            settings=limits,
+        )
+
+        with pytest.raises(RequestRateLimited) as raised:
+            enforce_session_read_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=actor,
+                settings=limits,
+            )
+
+    assert raised.value.scope == SCOPE_SESSION_READ_ACTOR
+
+
+def test_one_tenant_cannot_fill_anothers_session_read_bucket(
+    runtime_engine, tenants
+):
+    limits = Limits(session_read_org=1)
+
+    with Session(runtime_engine) as session:
+        enforce_session_read_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject=str(uuid.uuid4()),
+            settings=limits,
+        )
+
+        # The second tenant's own bucket is untouched.
+        enforce_session_read_limits(
+            session,
+            organization_id=tenants[1],
+            actor_subject=str(uuid.uuid4()),
+            settings=limits,
+        )
+
+
+def test_session_read_switch_is_independent_of_merchant_read(
+    runtime_engine, owner_engine, tenants
+):
+    class SessionReadOff(Limits):
+        session_read_rate_limit_enabled = False
+
+    limits = SessionReadOff(session_read_org=1)
+
+    with Session(runtime_engine) as session:
+        for _ in range(3):
+            enforce_session_read_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                settings=limits,
+            )
+
+    with owner_engine.connect() as connection:
+        rows = _count(
+            connection,
+            TENANT_TABLE,
+            scope=SCOPE_SESSION_READ_ORG,
+            subject=str(tenants[0]).lower(),
+        )
+
+    assert rows == 0
+
+    # The merchant-read switch is independent and still on.
+    read_limits = Limits(merchant_read_org=1)
+
+    with Session(runtime_engine) as session:
+        enforce_merchant_read_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject="pf-sk-sbx-8888888888888888",
+            settings=read_limits,
+        )
+
+        with pytest.raises(RequestRateLimited):
+            enforce_merchant_read_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject="pf-sk-sbx-8888888888888888",
+                settings=read_limits,
+            )
+
+
+def test_session_payment_admits_exactly_its_ceiling(
+    runtime_engine, owner_engine, tenants
+):
+    limits = Limits(session_payment_org=2)
+
+    with Session(runtime_engine) as session:
+        for _ in range(2):
+            enforce_session_payment_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                settings=limits,
+            )
+
+        with pytest.raises(RequestRateLimited) as raised:
+            enforce_session_payment_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                settings=limits,
+            )
+
+    assert raised.value.scope == SCOPE_SESSION_PAYMENT_ORG
+
+    with owner_engine.connect() as connection:
+        rows = _count(
+            connection,
+            TENANT_TABLE,
+            scope=SCOPE_SESSION_PAYMENT_ORG,
+            subject=str(tenants[0]).lower(),
+        )
+
+    assert rows == 3
+
+
+def test_session_payment_actor_ceiling_is_independent_of_org(
+    runtime_engine, tenants
+):
+    actor = str(uuid.uuid4())
+    limits = Limits(session_payment_actor=1)
+
+    with Session(runtime_engine) as session:
+        enforce_session_payment_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject=actor,
+            settings=limits,
+        )
+
+        with pytest.raises(RequestRateLimited) as raised:
+            enforce_session_payment_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=actor,
+                settings=limits,
+            )
+
+    assert raised.value.scope == SCOPE_SESSION_PAYMENT_ACTOR
+
+
+def test_session_payment_switch_is_independent_of_session_read(
+    runtime_engine, owner_engine, tenants
+):
+    class SessionPaymentOff(Limits):
+        session_payment_rate_limit_enabled = False
+
+    limits = SessionPaymentOff(session_payment_org=1)
+
+    with Session(runtime_engine) as session:
+        for _ in range(3):
+            enforce_session_payment_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                settings=limits,
+            )
+
+    with owner_engine.connect() as connection:
+        rows = _count(
+            connection,
+            TENANT_TABLE,
+            scope=SCOPE_SESSION_PAYMENT_ORG,
+            subject=str(tenants[0]).lower(),
+        )
+
+    assert rows == 0
+
+    # The session-read switch is independent and still on.
+    read_limits = Limits(session_read_org=1)
+
+    with Session(runtime_engine) as session:
+        enforce_session_read_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject=str(uuid.uuid4()),
+            settings=read_limits,
+        )
+
+        with pytest.raises(RequestRateLimited):
+            enforce_session_read_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                settings=read_limits,
+            )
+
+
+def test_the_decline_bucket_is_read_but_not_written_by_requests(
+    runtime_engine, owner_engine, tenants
+):
+    """Declines are counted only by `record_payment_decline`."""
+
+    with Session(runtime_engine) as session:
+        enforce_checkout_create_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject=str(uuid.uuid4()),
+            order_id=uuid.uuid4(),
+            settings=Limits(),
+        )
+
+    with owner_engine.connect() as connection:
+        declined = _count(
+            connection,
+            TENANT_TABLE,
+            scope=SCOPE_CHECKOUT_DECLINE_ORG,
+            subject=str(tenants[0]).lower(),
+        )
+
+    assert declined == 0
+
+    with Session(runtime_engine) as session:
+        record_payment_decline(
+            session,
+            organization_id=tenants[0],
+            settings=Limits(),
+        )
+        session.commit()
+
+    with owner_engine.connect() as connection:
+        declined = _count(
+            connection,
+            TENANT_TABLE,
+            scope=SCOPE_CHECKOUT_DECLINE_ORG,
+            subject=str(tenants[0]).lower(),
+        )
+
+    assert declined == 1
+
+
+def test_a_decline_cluster_tightens_checkout_create(
+    runtime_engine, tenants
+):
+    """Card-testing resistance: declines gate new checkout sessions
+    regardless of the three creation ceilings themselves."""
+
+    limits = Limits(checkout_decline_org=2)
+
+    with Session(runtime_engine) as session:
+        for _ in range(3):
+            record_payment_decline(
+                session,
+                organization_id=tenants[0],
+                settings=limits,
+            )
+            session.commit()
+
+    with Session(runtime_engine) as session:
+        with pytest.raises(RequestRateLimited) as raised:
+            enforce_checkout_create_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                order_id=uuid.uuid4(),
+                settings=limits,
+            )
+
+    assert raised.value.scope == SCOPE_CHECKOUT_DECLINE_ORG
+
+
+def test_a_decline_cluster_tightens_session_payment(
+    runtime_engine, tenants
+):
+    """The same signal gates session-initiated payments too."""
+
+    limits = Limits(checkout_decline_org=2)
+
+    with Session(runtime_engine) as session:
+        for _ in range(3):
+            record_payment_decline(
+                session,
+                organization_id=tenants[0],
+                settings=limits,
+            )
+            session.commit()
+
+    with Session(runtime_engine) as session:
+        with pytest.raises(RequestRateLimited) as raised:
+            enforce_session_payment_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                settings=limits,
+            )
+
+    assert raised.value.scope == SCOPE_CHECKOUT_DECLINE_ORG
+
+
+def test_declines_do_not_cross_tenants(runtime_engine, tenants):
+    limits = Limits(checkout_decline_org=1)
+
+    with Session(runtime_engine) as session:
+        for _ in range(2):
+            record_payment_decline(
+                session,
+                organization_id=tenants[0],
+                settings=limits,
+            )
+            session.commit()
+
+    with Session(runtime_engine) as session:
+        # The second tenant's own checkout-creation is untouched.
+        enforce_checkout_create_limits(
+            session,
+            organization_id=tenants[1],
+            actor_subject=str(uuid.uuid4()),
+            order_id=uuid.uuid4(),
+            settings=limits,
+        )
+
+
+def test_decline_tracking_switch_disables_recording(
+    runtime_engine, owner_engine, tenants
+):
+    class DeclineTrackingOff(Limits):
+        checkout_decline_tracking_enabled = False
+
+    limits = DeclineTrackingOff()
+
+    with Session(runtime_engine) as session:
+        for _ in range(3):
+            record_payment_decline(
+                session,
+                organization_id=tenants[0],
+                settings=limits,
+            )
+            session.commit()
+
+    with owner_engine.connect() as connection:
+        declined = _count(
+            connection,
+            TENANT_TABLE,
+            scope=SCOPE_CHECKOUT_DECLINE_ORG,
+            subject=str(tenants[0]).lower(),
+        )
+
+    assert declined == 0

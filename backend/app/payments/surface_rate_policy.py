@@ -126,14 +126,22 @@ __all__ = [
     "SCOPE_MERCHANT_READ_ACTOR",
     "SCOPE_DASHBOARD_REFUND_ORG",
     "SCOPE_DASHBOARD_REFUND_ACTOR",
+    "SCOPE_SESSION_READ_ORG",
+    "SCOPE_SESSION_READ_ACTOR",
+    "SCOPE_SESSION_PAYMENT_ORG",
+    "SCOPE_SESSION_PAYMENT_ACTOR",
+    "SCOPE_CHECKOUT_DECLINE_ORG",
     # Groups.
     "ORDER_SCOPES",
     "CHECKOUT_CREATE_SCOPES",
     "CHECKOUT_REQUEST_SCOPES",
     "CHECKOUT_SOURCE_SCOPES",
+    "CHECKOUT_DECLINE_SCOPES",
     "IDENTITY_SOURCE_SCOPES",
     "MERCHANT_READ_SCOPES",
     "DASHBOARD_REFUND_SCOPES",
+    "SESSION_READ_SCOPES",
+    "SESSION_PAYMENT_SCOPES",
     "TENANT_SCOPES",
     "SOURCE_SCOPES",
     "DEFAULTS_BY_SCOPE",
@@ -187,13 +195,22 @@ SCOPE_DASHBOARD_REFUND_ACTOR = (
     rate_scopes.SCOPE_DASHBOARD_REFUND_ACTOR
 )
 
+SCOPE_SESSION_READ_ORG = rate_scopes.SCOPE_SESSION_READ_ORG
+SCOPE_SESSION_READ_ACTOR = rate_scopes.SCOPE_SESSION_READ_ACTOR
+SCOPE_SESSION_PAYMENT_ORG = rate_scopes.SCOPE_SESSION_PAYMENT_ORG
+SCOPE_SESSION_PAYMENT_ACTOR = rate_scopes.SCOPE_SESSION_PAYMENT_ACTOR
+SCOPE_CHECKOUT_DECLINE_ORG = rate_scopes.SCOPE_CHECKOUT_DECLINE_ORG
+
 ORDER_SCOPES = rate_scopes.ORDER_SCOPES
 CHECKOUT_CREATE_SCOPES = rate_scopes.CHECKOUT_CREATE_SCOPES
 CHECKOUT_REQUEST_SCOPES = rate_scopes.CHECKOUT_REQUEST_SCOPES
 CHECKOUT_SOURCE_SCOPES = rate_scopes.CHECKOUT_SOURCE_SCOPES
+CHECKOUT_DECLINE_SCOPES = rate_scopes.CHECKOUT_DECLINE_SCOPES
 IDENTITY_SOURCE_SCOPES = rate_scopes.IDENTITY_SOURCE_SCOPES
 MERCHANT_READ_SCOPES = rate_scopes.MERCHANT_READ_SCOPES
 DASHBOARD_REFUND_SCOPES = rate_scopes.DASHBOARD_REFUND_SCOPES
+SESSION_READ_SCOPES = rate_scopes.SESSION_READ_SCOPES
+SESSION_PAYMENT_SCOPES = rate_scopes.SESSION_PAYMENT_SCOPES
 
 TENANT_SCOPES = rate_scopes.TENANT_SCOPES
 SOURCE_SCOPES = rate_scopes.SOURCE_SCOPES
@@ -289,6 +306,45 @@ _DEFAULTS = MappingProxyType(
         # tighter refund pair.
         SCOPE_DASHBOARD_REFUND_ORG: (60, 300),
         SCOPE_DASHBOARD_REFUND_ACTOR: (60, 150),
+        # Phase 7G.25, gap G29's "dashboard read protection" item.
+        # One pair across every GET the dashboard's HTML surface
+        # and the two session-authenticated JSON routers
+        # (`payment_orders.py`, `payments.py`) expose through
+        # `require_user` -- the same reasoning the merchant-read
+        # pair above uses: aggregate read cost, not any one route.
+        # Sized identically to that pair; there is no reason a
+        # signed-in session should be read more cheaply or more
+        # expensively than an API credential reading the same
+        # data.
+        SCOPE_SESSION_READ_ORG: (60, 300),
+        SCOPE_SESSION_READ_ACTOR: (60, 150),
+        # Phase 7G.25. `payments.py`'s `initiate_payment_api`, the
+        # one way to call `initiate_provider_payment` outside the
+        # hosted checkout, had no limiter of any kind. Tighter
+        # than order/checkout-session creation because this one
+        # actually calls the provider; looser than the refund pair
+        # because this is payment IN, not a reservation against a
+        # stored balance. PayFlow's own configurable default --
+        # no provider in this project's research publishes a
+        # number for a session-initiated (as opposed to hosted-
+        # checkout) payment call, because this shape of endpoint
+        # is specific to this project's own history.
+        SCOPE_SESSION_PAYMENT_ORG: (60, 30),
+        SCOPE_SESSION_PAYMENT_ACTOR: (60, 15),
+        # Phase 7G.25, card-testing resistance. Counts definite
+        # provider declines only (`InitiationOutcome.DECLINED`),
+        # never an ambiguous or unresolved outcome. A ten-minute
+        # window with a generous ceiling: sized to stay clear of
+        # a real merchant's ordinary decline noise (insufficient
+        # funds, expired cards -- genuine customers produce these
+        # too) while still bounding a rapid-fire burst against one
+        # tenant's checkout. This is PayFlow's own first attempt at
+        # the signal, explicitly a heuristic rather than a
+        # guarantee -- see
+        # `docs/security/PHASE_7G_25_RESEARCH_AND_PLAN.md` for why
+        # device fingerprinting and issuer-side risk scoring are
+        # NOT what this bucket claims to provide.
+        SCOPE_CHECKOUT_DECLINE_ORG: (600, 20),
     }
 )
 

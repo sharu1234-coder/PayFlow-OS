@@ -25,6 +25,12 @@ AI-powered payment orchestration SaaS in India.
 8. Test security and payment state transitions.
 9. Build an original, accessible design system.
 10. Do not deploy live payments without approval.
+11. Before every substantial development phase, research current
+    official payment-provider documentation, relevant maintained
+    payment-platform repositories, applicable security standards
+    and regulatory dependencies. Record sources and decisions
+    before implementation. Verify licenses before reuse. Never
+    copy payment-critical code blindly.
 
 ## Launch Gates
 - Verified payment processor agreements
