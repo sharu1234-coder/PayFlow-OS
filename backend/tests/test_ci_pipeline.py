@@ -538,10 +538,19 @@ def test_the_matrix_pins_the_closed_reference_gap():
     that matters is stated separately below, because it is the
     reason this test exists and it must survive any future
     addition.
+
+    Phase 7G.23 added `pending_reconciliation_count`, the
+    durable count of this attempt's refund reservations stuck at
+    `requires_reconciliation`. Same reasoning, same one-column
+    growth.
     """
 
     assert matrix.RUNTIME_ATTEMPT_UPDATE == frozenset(
-        {"status", "refunded_minor_units"}
+        {
+            "status",
+            "refunded_minor_units",
+            "pending_reconciliation_count",
+        }
     )
 
     # The property, not the list. A provider reference is never

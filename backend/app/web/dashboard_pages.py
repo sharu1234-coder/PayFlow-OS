@@ -568,7 +568,9 @@ def _refund_control(
     if payment["status"] != "succeeded":
         return Markup("")
 
-    facts = join([
+    backlog = payment["pending_reconciliation_count"]
+
+    rows = [
         statement_row(
             "Refunded or pending",
             format_amount(
@@ -590,9 +592,56 @@ def _refund_control(
                 payment["currency"],
             ),
         ),
-    ])
+    ]
 
-    if payment["refundable_minor_units"] <= 0:
+    if backlog > 0:
+        # A `requires_reconciliation` reservation holds balance
+        # with no row in the refunds table below to show for it
+        # -- that row is written in a phase such a reservation
+        # never reaches. Phase 7G.23, gap G31's remaining half:
+        # this is the one durable, stated reason the three
+        # figures above would otherwise not fully add up.
+        rows.append(
+            statement_row(
+                "Awaiting the provider",
+                "{} refund(s) not yet confirmed".format(backlog),
+            )
+        )
+
+    facts = join(rows)
+
+    retry = payment.get("pending_retry")
+
+    if retry is not None:
+        action = html(
+            '<form class="stack" method="post" '
+            'action="{base}/payments/{order_id}/attempts/'
+            '{attempt_id}/refunds">'
+            "{csrf}"
+            '<input type="hidden" name="idempotency_key" '
+            'value="{key}">'
+            '<input type="hidden" name="amount_minor_units" '
+            'value="{amount}">'
+            '<input type="hidden" name="currency" '
+            'value="{currency}">'
+            '<input type="hidden" name="reason" value="{reason}">'
+            '<p class="field__hint">The provider has not '
+            "confirmed this refund yet. The amount stays held; "
+            "nothing further is sent until you check again.</p>"
+            '<p class="row-actions">'
+            '<button class="button button--inline" '
+            'type="submit">Check again</button></p>'
+            "</form>",
+            base=base,
+            order_id=order_id,
+            attempt_id=payment["attempt_id"],
+            csrf=_csrf(csrf_token),
+            key=retry["idempotency_key"],
+            amount=retry["amount_minor_units"],
+            currency=retry["currency"],
+            reason=retry["reason"],
+        )
+    elif payment["refundable_minor_units"] <= 0:
         action = Markup("")
     elif not can_refund:
         action = _notice(

@@ -867,13 +867,18 @@ def test_the_attempt_insert_columns_are_real_columns():
 
     assert set(payment_initiation.ATTEMPT_INSERT_COLUMNS) <= names
 
-    # Two columns the database owns rather than the
-    # initiation path: `created_at`, and -- since Phase 7G.17 --
-    # `refunded_minor_units`, which defaults to 0 and is only
-    # ever moved by the refund service.
+    # Columns the database owns rather than the initiation path:
+    # `created_at`; `refunded_minor_units`, since Phase 7G.17,
+    # which defaults to 0 and is only ever moved by the refund
+    # service; and `pending_reconciliation_count`, since Phase
+    # 7G.23, the same shape for the same reason.
     assert names - set(
         payment_initiation.ATTEMPT_INSERT_COLUMNS
-    ) == {"created_at", "refunded_minor_units"}
+    ) == {
+        "created_at",
+        "refunded_minor_units",
+        "pending_reconciliation_count",
+    }
 
 
 def test_the_registry_insert_columns_withhold_the_timestamps():

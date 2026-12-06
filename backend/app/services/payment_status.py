@@ -113,6 +113,9 @@ class AttemptStatusView:
     #: that needs it, because it already lives on the same row
     #: this view is built from.
     refunded_minor_units: int
+    #: How many of this attempt's refund reservations are stuck
+    #: unresolved. Phase 7G.23, gap G31's remaining half.
+    pending_reconciliation_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +251,9 @@ def _attempt_view(
             attempt_id=row.id,
         ),
         refunded_minor_units=row.refunded_minor_units,
+        pending_reconciliation_count=(
+            row.pending_reconciliation_count
+        ),
     )
 
 
@@ -263,6 +269,7 @@ _ATTEMPT_COLUMNS = (
     PaymentAttempt.status,
     PaymentAttempt.created_at,
     PaymentAttempt.refunded_minor_units,
+    PaymentAttempt.pending_reconciliation_count,
 )
 
 

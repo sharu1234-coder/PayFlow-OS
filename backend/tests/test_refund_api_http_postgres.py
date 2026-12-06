@@ -959,6 +959,17 @@ def _refunded_total(migrator_engine, payment_id):
         ).scalar_one()
 
 
+def _pending_reconciliation_count(migrator_engine, payment_id):
+    with migrator_engine.connect() as connection:
+        return connection.execute(
+            text(
+                "SELECT pending_reconciliation_count FROM "
+                f"{SCHEMA}.payment_attempts WHERE id = :id"
+            ),
+            {"id": payment_id},
+        ).scalar_one()
+
+
 def _refund_rows(migrator_engine, payment_id):
     with migrator_engine.connect() as connection:
         return connection.execute(
@@ -2062,16 +2073,41 @@ def test_an_unavailable_provider_holds_the_balance_and_says_so(
         migrator_engine, tenants.primary.organization_id
     ) == ["requires_reconciliation"]
 
+    # Phase 7G.23: counted, not just flagged.
+    assert (
+        _pending_reconciliation_count(migrator_engine, payment_id)
+        == 1
+    )
+
 
 def test_retrying_an_unresolved_refund_with_the_same_key(
-    client, keys, make_payment, migrator_engine
+    client, keys, make_payment, migrator_engine, tenants
 ):
-    """The documented retry path, and the safe one.
+    """The documented retry path, exercised, not just described.
 
-    The contract tells the caller to resend with the SAME key.
-    Doing so finds the flagged reservation and answers 409
-    ``refund_requires_reconciliation`` -- it does not call the
-    provider again and does not reserve any further balance.
+    Phase 7G.17's module docstring has said since it was written
+    that a retry calls ``reconcile_refund``, never ``create_refund``
+    again. Until Phase 7G.23 nothing in the application ever
+    reached that call: the second request was refused the moment
+    the flagged reservation was found. This is that retry, actually
+    taken -- and because ``unavailable_before_accept`` means the
+    provider was never reached at all, there is nothing for
+    ``reconcile_refund`` to find even on this second look, so the
+    honest answer is still 503 ``refund_unresolved``, the same
+    answer the first request got.
+
+    The sandbox has no scenario this suite can use to prove the
+    *other* half -- a retry whose reconcile call finds an answer
+    and resolves. Every scenario that raises during ``create_
+    refund`` either never stores anything to find
+    (``unavailable_before_accept``, ``declined``) or stores it
+    before raising, so the very first inline reconcile already
+    finds it (``timeout_after_accept``) -- there is no scenario
+    that is ambiguous on first contact and answerable only later.
+    That half of the retry path is exercised by code, not by an
+    integration test here; it reuses ``_record_refund_outcome``,
+    which every successful and every declined refund in this file
+    already exercises through the fresh-request path.
     """
 
     payment_id = make_payment(
@@ -2091,12 +2127,67 @@ def test_retrying_an_unresolved_refund_with_the_same_key(
         client, keys.full, payment_id, idempotency_key=key
     )
 
-    assert second.status_code == 409, second.text
-    assert _code(second) == "refund_requires_reconciliation"
+    # Still unknown, not "in conflict": a retry asks the provider
+    # again (a read), it does not refuse to ask.
+    assert second.status_code == 503, second.text
+    assert _code(second) == "refund_unresolved"
 
-    # Nothing further was reserved.
+    # Nothing further was reserved, and the stuck count was not
+    # double-counted for the one reservation retrying twice.
     assert (
         _refunded_total(migrator_engine, payment_id) == 1_000_000
+    )
+    assert _reservations(
+        migrator_engine, tenants.primary.organization_id
+    ) == ["requires_reconciliation"]
+    assert (
+        _pending_reconciliation_count(migrator_engine, payment_id)
+        == 1
+    )
+
+
+def test_a_mismatched_retry_is_a_conflict_not_a_resolution(
+    client, keys, make_payment, migrator_engine
+):
+    """A key can only retry the request it was minted for.
+
+    Resending the same key with a *different* amount is refused
+    outright, exactly as a same-key replay with different values
+    already is on a settled refund. Without this check, a caller
+    could "retry" its way into resolving someone else's stuck
+    reservation with its own amount and reason.
+    """
+
+    payment_id = make_payment(
+        scenario="unavailable_before_accept"
+    )
+
+    key = _key("unresolved-mismatch")
+
+    first = _refund(
+        client, keys.full, payment_id, idempotency_key=key
+    )
+
+    assert first.status_code == 503, first.text
+    assert _code(first) == "refund_unresolved"
+
+    second = _refund(
+        client,
+        keys.full,
+        payment_id,
+        idempotency_key=key,
+        body=_body(amount_minor_units=500_000),
+    )
+
+    assert second.status_code == 409, second.text
+    assert _code(second) == "idempotency_key_reused"
+
+    assert (
+        _refunded_total(migrator_engine, payment_id) == 1_000_000
+    )
+    assert (
+        _pending_reconciliation_count(migrator_engine, payment_id)
+        == 1
     )
 
 
@@ -2167,6 +2258,12 @@ def test_a_new_key_after_an_unresolved_refund_holds_more(
         "requires_reconciliation",
         "requires_reconciliation",
     ]
+
+    # Phase 7G.23: the counter correctly reflects both, not one.
+    assert (
+        _pending_reconciliation_count(migrator_engine, payment_id)
+        == 2
+    )
 
 
 def test_refunds_switched_off_answer_unavailable(

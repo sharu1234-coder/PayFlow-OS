@@ -191,6 +191,20 @@ class PaymentAttempt(Base):
         server_default=text("0"),
     )
 
+    #: How many of this attempt's refund reservations are stuck
+    #: at ``requires_reconciliation`` -- held, with no row in
+    #: ``payment_refunds`` naming them, because that row is
+    #: written in a phase a reservation at this status never
+    #: reaches. See migration c2f84a9e71b3's docstring: this is
+    #: what gives that silent possibility a durable, countable
+    #: fact. Last in the declaration for the same reason
+    #: ``refunded_minor_units`` is: ``ADD COLUMN`` appends it.
+    pending_reconciliation_count: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        server_default=text("0"),
+    )
+
     __table_args__ = (
         ForeignKeyConstraint(
             [
@@ -276,6 +290,10 @@ class PaymentAttempt(Base):
         CheckConstraint(
             "refunded_minor_units <= amount_minor_units",
             name="refunded_within_amount",
+        ),
+        CheckConstraint(
+            "pending_reconciliation_count >= 0",
+            name="pending_reconciliation_count_nonnegative",
         ),
     )
 

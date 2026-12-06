@@ -339,6 +339,7 @@ _ATTEMPT_COLUMNS = (
     "provider_code",
     "provider_payment_id",
     "refunded_minor_units",
+    "pending_reconciliation_count",
 )
 
 
@@ -636,6 +637,43 @@ def _release_balance(
     )
 
 
+def _adjust_pending_reconciliation(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    attempt_id: uuid.UUID,
+    delta: int,
+) -> None:
+    """Track how many of an attempt's reservations are stuck.
+
+    Phase 7G.23, gap G31's remaining half. A reservation that
+    reaches ``requires_reconciliation`` carries no refund row --
+    the INSERT is phase three, and a reservation at this status
+    never reaches it -- so nothing in ``payment_refunds`` can ever
+    say "this payment is holding money against an answer no one
+    has gotten yet." This counter is that durable, explicit
+    signal: incremented here, decremented only by
+    :func:`_record_refund_outcome` resolving the same reservation
+    a later call retries. It does not change what a request may
+    do; it only makes an existing possibility visible and
+    countable.
+    """
+
+    db.execute(
+        sa.text(
+            f"UPDATE {ATTEMPTS_TABLE} "
+            "SET pending_reconciliation_count = "
+            "    pending_reconciliation_count + :delta "
+            "WHERE organization_id = :org AND id = :attempt"
+        ),
+        {
+            "delta": delta,
+            "org": organization_id,
+            "attempt": attempt_id,
+        },
+    )
+
+
 def _reservation(
     db: Session,
     *,
@@ -767,6 +805,173 @@ def _receipt(row: dict, *, captured: int, reserved: int,
         created_at=row["created_at"],
         completed_at=row["completed_at"],
         replayed=replayed,
+    )
+
+
+def _record_refund_outcome(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    attempt: dict,
+    reservation_id: uuid.UUID,
+    idempotency_key: str,
+    amount_minor_units: int,
+    currency: str,
+    reason: str,
+    channel: str,
+    actor_type: str,
+    actor_id: str | None,
+    requester: dict,
+    outcome,
+    pending_reconciliation_delta: int = 0,
+) -> RefundReceipt:
+    """Phase 3: record. Commits.
+
+    Shared by a fresh request's first call and by a same-key
+    retry of a reservation stuck at ``requires_reconciliation``.
+    The two differ only in how ``outcome`` was obtained -- a fresh
+    ``create_refund`` versus a retry's plain ``reconcile_refund``
+    read -- and in whether resolving it also clears the stuck
+    count a retry is closing out.
+
+    ``outcome`` is ``None`` only for a definite refusal the
+    provider gave no object for: a retry never calls this helper
+    with ``outcome=None``, because an inconclusive retry raises
+    :class:`RefundUnresolved` before it ever reaches here.
+    """
+
+    attempt_id = attempt["id"]
+    refund_id = uuid.uuid4()
+
+    if outcome is None:
+        status = RefundState.FAILED.value
+        provider_refund_id = None
+        failure_code = "provider_declined"
+    else:
+        status = outcome.state.value
+        provider_refund_id = outcome.provider_refund_id
+        failure_code = (
+            "provider_declined"
+            if outcome.state is RefundState.FAILED
+            else None
+        )
+
+    settled = status != RefundState.PENDING.value
+
+    db.execute(
+        refund_insert_statement(
+            {
+                "id": refund_id,
+                "organization_id": organization_id,
+                "attempt_id": attempt_id,
+                "order_id": attempt["order_id"],
+                "amount_minor_units": amount_minor_units,
+                "currency": currency,
+                "status": status,
+                "provider_code": attempt["provider_code"],
+                "provider_refund_id": provider_refund_id,
+                "idempotency_key": idempotency_key,
+                "reason": reason,
+                "requested_via": channel,
+                "requested_by_user_id": requester.get(
+                    "requested_by_user_id"
+                ),
+                "requested_by_key_identifier": requester.get(
+                    "requested_by_key_identifier"
+                ),
+                "created_at": sa.func.now(),
+                # A settled refund arrives settled. See the
+                # migration's INSERT_COLUMNS comment: the
+                # completion CHECK is per statement.
+                "completed_at": (
+                    sa.func.now() if settled else None
+                ),
+                "failure_code": failure_code,
+            }
+        )
+    )
+
+    if status == RefundState.FAILED.value:
+        _release_balance(
+            db,
+            organization_id=organization_id,
+            attempt_id=attempt_id,
+            amount_minor_units=amount_minor_units,
+        )
+
+    _settle_reservation(
+        db,
+        reservation_id=reservation_id,
+        status="completed"
+        if status != RefundState.FAILED.value
+        else "failed",
+    )
+
+    if pending_reconciliation_delta:
+        _adjust_pending_reconciliation(
+            db,
+            organization_id=organization_id,
+            attempt_id=attempt_id,
+            delta=pending_reconciliation_delta,
+        )
+
+    _audit(
+        db,
+        organization_id=organization_id,
+        event_type=(
+            audit_vocab.REFUND_FAILED
+            if status == RefundState.FAILED.value
+            else audit_vocab.REFUND_SUCCEEDED
+        ),
+        outcome=(
+            "failed"
+            if status == RefundState.FAILED.value
+            else "succeeded"
+        ),
+        actor_type=actor_type,
+        actor_id=actor_id,
+        refund_id=refund_id,
+        order_id=attempt["order_id"],
+        event_metadata={
+            "amount_minor_units": amount_minor_units,
+            "currency": currency,
+            "refund_status": status,
+        },
+    )
+
+    # Read the receipt BEFORE committing. `bind_tenant` is
+    # declared "for this transaction", so a commit ends the
+    # tenant context and a read after it is a read with no tenant
+    # bound -- which row-level security correctly answers with
+    # nothing. Reading here is also one fewer round trip.
+    row = read_refund(
+        db,
+        organization_id=organization_id,
+        refund_id=refund_id,
+    )
+
+    reserved = _load_attempt(
+        db,
+        organization_id=organization_id,
+        attempt_id=attempt_id,
+    )["refunded_minor_units"]
+
+    db.commit()
+
+    metrics.REFUNDS.increment(path=channel, outcome=status)
+
+    log_event(
+        logger,
+        "refund.recorded",
+        refund_channel=channel,
+        refund_status=status,
+    )
+
+    return _receipt(
+        row,
+        captured=attempt["amount_minor_units"],
+        reserved=reserved,
+        replayed=False,
     )
 
 
@@ -957,31 +1162,6 @@ def request_refund(
     # =========================================================
     # Phase 1: reserve. Commits.
     # =========================================================
-    held = _reservation(
-        db,
-        organization_id=organization_id,
-        idempotency_key=idempotency_key,
-    )
-
-    if held is not None:
-        # A reservation with no refund row means a previous
-        # request got past phase 1 and did not record an
-        # outcome. Both cases refuse; `requires_reconciliation`
-        # is the one that means money may have moved.
-        code = (
-            "refund_requires_reconciliation"
-            if held["status"] == "requires_reconciliation"
-            else "refund_in_progress"
-        )
-
-        metrics.REFUNDS.increment(
-            path=channel,
-            outcome="unresolved"
-            if held["status"] == "requires_reconciliation"
-            else "conflict",
-        )
-        raise RefundConflict(code)
-
     attempt = _load_attempt(
         db,
         organization_id=organization_id,
@@ -1000,6 +1180,88 @@ def request_refund(
         # answer -- a refusal must not confirm an id exists.
         raise RefundRefused(
             RefundRefusal.ATTEMPT_NOT_REFUNDABLE
+        )
+
+    held = _reservation(
+        db,
+        organization_id=organization_id,
+        idempotency_key=idempotency_key,
+    )
+
+    if held is not None:
+        if held["status"] != "requires_reconciliation":
+            # A reservation mid-flight right now: an earlier
+            # request holding this exact key has not yet reached
+            # phase three at all. Refuse; it is not this
+            # request's place to guess what it will record.
+            metrics.REFUNDS.increment(
+                path=channel, outcome="conflict"
+            )
+            raise RefundConflict("refund_in_progress")
+
+        if held["request_fingerprint"] != fingerprint:
+            # Same key, a different request. A retry's safety
+            # rests entirely on the fingerprint matching: without
+            # this, a caller could "retry" its way into resolving
+            # someone else's stuck reservation with its own
+            # amount and reason.
+            metrics.REFUNDS.increment(
+                path=channel, outcome="conflict"
+            )
+            raise RefundConflict("idempotency_key_reused")
+
+        # Phase 7G.23, gap G31's remaining half. The module
+        # docstring has said since Phase 7G.17 that a retry calls
+        # `reconcile_refund`, never `create_refund`, again -- but
+        # until this phase nothing ever reached that retry: a
+        # second request carrying the same key was refused right
+        # here, before it got the chance. A reservation that
+        # reaches `requires_reconciliation` had no path back from
+        # that point at all. This is that path, and the only one:
+        # a read, never a second call that could move money twice.
+        command = CreateRefundCommand(
+            organization_id=organization_id,
+            provider_payment_id=attempt["provider_payment_id"],
+            amount=Money(
+                minor_units=amount_minor_units,
+                currency=currency,
+            ),
+            idempotency_key=idempotency_key,
+        )
+
+        try:
+            retry_outcome = provider.reconcile_refund(command)
+        except ProviderError:
+            retry_outcome = None
+
+        if retry_outcome is None:
+            metrics.REFUNDS.increment(
+                path=channel, outcome="unresolved"
+            )
+            log_event(
+                logger,
+                "refund.unresolved",
+                refund_channel=channel,
+            )
+            raise RefundUnresolved(
+                "The refund outcome is still unknown"
+            )
+
+        return _record_refund_outcome(
+            db,
+            organization_id=organization_id,
+            attempt=attempt,
+            reservation_id=held["id"],
+            idempotency_key=idempotency_key,
+            amount_minor_units=amount_minor_units,
+            currency=currency,
+            reason=reason,
+            channel=channel,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            requester=requester,
+            outcome=retry_outcome,
+            pending_reconciliation_delta=-1,
         )
 
     snapshot = AttemptRefundSnapshot(
@@ -1151,6 +1413,12 @@ def request_refund(
             reservation_id=reservation_id,
             status="requires_reconciliation",
         )
+        _adjust_pending_reconciliation(
+            db,
+            organization_id=organization_id,
+            attempt_id=attempt_id,
+            delta=1,
+        )
         db.commit()
 
         metrics.REFUNDS.increment(
@@ -1167,131 +1435,20 @@ def request_refund(
             "The refund outcome is unknown"
         )
 
-    refund_id = uuid.uuid4()
-
-    if outcome is None:
-        # A definite refusal with no provider object. No money
-        # moved, so the reservation is released.
-        status = RefundState.FAILED.value
-        provider_refund_id = None
-        failure_code = "provider_declined"
-    else:
-        status = outcome.state.value
-        provider_refund_id = outcome.provider_refund_id
-        failure_code = (
-            "provider_declined"
-            if outcome.state is RefundState.FAILED
-            else None
-        )
-
-    settled = status != RefundState.PENDING.value
-
-    db.execute(
-        refund_insert_statement(
-            {
-                "id": refund_id,
-                "organization_id": organization_id,
-                "attempt_id": attempt_id,
-                "order_id": attempt["order_id"],
-                "amount_minor_units": plan.amount_minor_units,
-                "currency": plan.currency,
-                "status": status,
-                "provider_code": attempt["provider_code"],
-                "provider_refund_id": provider_refund_id,
-                "idempotency_key": idempotency_key,
-                "reason": reason,
-                "requested_via": channel,
-                "requested_by_user_id": requester.get(
-                    "requested_by_user_id"
-                ),
-                "requested_by_key_identifier": requester.get(
-                    "requested_by_key_identifier"
-                ),
-                "created_at": sa.func.now(),
-                # A settled refund arrives settled. See the
-                # migration's INSERT_COLUMNS comment: the
-                # completion CHECK is per statement.
-                "completed_at": (
-                    sa.func.now() if settled else None
-                ),
-                "failure_code": failure_code,
-            }
-        )
-    )
-
-    if status == RefundState.FAILED.value:
-        _release_balance(
-            db,
-            organization_id=organization_id,
-            attempt_id=attempt_id,
-            amount_minor_units=plan.amount_minor_units,
-        )
-
-    _settle_reservation(
-        db,
-        reservation_id=reservation_id,
-        status="completed"
-        if status != RefundState.FAILED.value
-        else "failed",
-    )
-
-    _audit(
+    return _record_refund_outcome(
         db,
         organization_id=organization_id,
-        event_type=(
-            audit_vocab.REFUND_FAILED
-            if status == RefundState.FAILED.value
-            else audit_vocab.REFUND_SUCCEEDED
-        ),
-        outcome=(
-            "failed"
-            if status == RefundState.FAILED.value
-            else "succeeded"
-        ),
+        attempt=attempt,
+        reservation_id=reservation_id,
+        idempotency_key=idempotency_key,
+        amount_minor_units=plan.amount_minor_units,
+        currency=plan.currency,
+        reason=reason,
+        channel=channel,
         actor_type=actor_type,
         actor_id=actor_id,
-        refund_id=refund_id,
-        order_id=attempt["order_id"],
-        event_metadata={
-            "amount_minor_units": plan.amount_minor_units,
-            "currency": plan.currency,
-            "refund_status": status,
-        },
-    )
-
-    # Read the receipt BEFORE committing. `bind_tenant` is
-    # declared "for this transaction", so a commit ends the
-    # tenant context and a read after it is a read with no tenant
-    # bound -- which row-level security correctly answers with
-    # nothing. Reading here is also one fewer round trip.
-    row = read_refund(
-        db,
-        organization_id=organization_id,
-        refund_id=refund_id,
-    )
-
-    reserved = _load_attempt(
-        db,
-        organization_id=organization_id,
-        attempt_id=attempt_id,
-    )["refunded_minor_units"]
-
-    db.commit()
-
-    metrics.REFUNDS.increment(path=channel, outcome=status)
-
-    log_event(
-        logger,
-        "refund.recorded",
-        refund_channel=channel,
-        refund_status=status,
-    )
-
-    return _receipt(
-        row,
-        captured=attempt["amount_minor_units"],
-        reserved=reserved,
-        replayed=False,
+        requester=requester,
+        outcome=outcome,
     )
 
 

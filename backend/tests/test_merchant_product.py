@@ -1503,7 +1503,9 @@ def _every_page():
         "refundable_minor_units": 24940000,
         "settled_minor_units": 50000,
         "posture": "partial",
+        "pending_reconciliation_count": 0,
         "refund_nonce": "n" * 32,
+        "pending_retry": None,
     }
 
     refund = {

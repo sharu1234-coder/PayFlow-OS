@@ -209,11 +209,15 @@ def migrator_engine():
 #: the refund outcome differs, which is the one axis these tests
 #: need to vary. "stuck" never resolves, which is what the
 #: synchronize test needs: a refund that stays pending with
-#: nothing delivered for it.
+#: nothing delivered for it. "ambiguous" never even reaches the
+#: provider, which is what the "check again" test needs: a
+#: reservation that reaches `requires_reconciliation` and has no
+#: ledger row to show for it at all.
 TENANTS = {
     "shop": "success",
     "other": "success",
     "stuck": "pending",
+    "ambiguous": "unavailable_before_accept",
 }
 
 
@@ -648,6 +652,72 @@ def _refund_rows(migrator_engine, organization_id):
         ).all()
 
 
+def _pending_reconciliation_count(migrator_engine, attempt_id):
+    with migrator_engine.begin() as connection:
+        return connection.execute(
+            text(
+                "SELECT pending_reconciliation_count "
+                f"FROM {SCHEMA}.payment_attempts "
+                "WHERE id = :id"
+            ),
+            {"id": attempt_id},
+        ).scalar_one()
+
+
+def _retry_key(body, attempt_id):
+    """The exact idempotency key a "check again" form carries.
+
+    Phase 7G.23. Scoped to the one matching attempt's form the
+    same way ``_refund_nonce`` is, and DOTALL for the same reason:
+    the key field follows the form tag by several lines.
+    """
+
+    pattern = (
+        r'action="[^"]*/attempts/'
+        + re.escape(attempt_id)
+        + r'/refunds">.*?name="idempotency_key" '
+        r'value="([A-Za-z0-9_-]{10,128})"'
+    )
+
+    match = re.search(pattern, body, re.DOTALL)
+
+    assert match is not None, body
+
+    return match.group(1)
+
+
+def _check_again(
+    client,
+    tenant,
+    order_id,
+    attempt_id,
+    *,
+    idempotency_key,
+    amount,
+    currency=CURRENCY,
+    reason="requested_by_customer",
+    csrf=None,
+    follow_redirects=False,
+):
+    """Resubmit a "check again" form: the same key, not a nonce."""
+
+    body = (
+        f"csrf_token={csrf if csrf is not None else _form_csrf(tenant)}"
+        f"&amount_minor_units={amount}"
+        f"&currency={currency}"
+        f"&reason={reason}"
+        f"&idempotency_key={idempotency_key}"
+    )
+
+    return client.post(
+        f"{_base(tenant)}/payments/{order_id}"
+        f"/attempts/{attempt_id}/refunds",
+        headers=_form_headers(tenant),
+        content=body,
+        follow_redirects=follow_redirects,
+    )
+
+
 # ===============================================================
 # A. The refund appears, is refundable, and can be requested
 # ===============================================================
@@ -993,3 +1063,126 @@ def test_synchronize_is_safe_with_nothing_to_apply(
 
     assert len(rows) == 1
     assert rows[0].status == "pending"
+
+
+# ===============================================================
+# G. An unresolved refund: visible, and "check again" is safe
+# ===============================================================
+
+
+def test_an_unresolved_refund_is_visible_and_check_again_is_honest(
+    merchant_client, tenants, migrator_engine,
+):
+    """Phase 7G.23, gap G31's remaining half, from the dashboard.
+
+    "ambiguous" never reaches the provider at all, so the refund
+    request comes back `RefundUnresolved`: no row in the refunds
+    table, and the held amount is explained on the order page
+    rather than left as an unaccounted gap between "refunded or
+    pending" and the (empty) table beneath it. The page offers
+    "check again" against that exact reservation; using it is
+    honest about still not knowing, and -- the behaviour this test
+    exists to pin -- never opens a second reservation for the same
+    stuck request.
+    """
+
+    tenant = tenants["ambiguous"]
+
+    order_id, body = _paid_order(merchant_client, tenant)
+    attempt_id = _attempt_id(body)
+    nonce = _refund_nonce(body, attempt_id)
+
+    first = _refund(
+        merchant_client, tenant, order_id, attempt_id,
+        amount=50000, nonce=nonce,
+    )
+
+    assert first.status_code == 422, first.text
+    assert "has not confirmed this refund yet" in first.text
+    assert "Check again" in first.text
+
+    retry_key = _retry_key(first.text, attempt_id)
+
+    # Visible: the held amount is explained, not just a gap
+    # between "refunded or pending" and an empty refunds table.
+    assert "Awaiting the provider" in first.text
+    assert "1 refund(s) not yet confirmed" in first.text
+
+    assert (
+        _pending_reconciliation_count(migrator_engine, attempt_id)
+        == 1
+    )
+    assert _refund_rows(migrator_engine, tenant.organization_id) == []
+
+    second = _check_again(
+        merchant_client, tenant, order_id, attempt_id,
+        idempotency_key=retry_key, amount=50000,
+    )
+
+    # Still unknown -- "ambiguous" never stores anything a later
+    # look could find -- so the honest answer is the same one,
+    # not a conflict and not an invented resolution.
+    assert second.status_code == 422, second.text
+    assert "has not confirmed this refund yet" in second.text
+
+    # Checking again must not have opened a second reservation:
+    # one stuck request, counted once, no further balance held.
+    assert (
+        _pending_reconciliation_count(migrator_engine, attempt_id)
+        == 1
+    )
+    assert _refund_rows(migrator_engine, tenant.organization_id) == []
+
+    captured = merchant_client.get(
+        f"{_base(tenant)}/payments/{order_id}",
+        headers=_session_headers(tenant),
+    ).text
+
+    # 500.00 of 2,499.00 is held by the stuck reservation, so a
+    # fresh page load still shows the true remaining refundable
+    # balance -- 1,999.00 -- alongside the explained backlog, not
+    # a form that pretends nothing is outstanding.
+    assert "Awaiting the provider" in captured
+    assert "1,999.00" in captured
+
+
+def test_a_mismatched_check_again_is_refused_not_resolved(
+    merchant_client, tenants, migrator_engine,
+):
+    """A retry's safety rests on matching the stuck request exactly.
+
+    Resubmitting the same key with a different amount must not be
+    treated as a resolution of the original reservation -- it is
+    refused, the same way a reused key with different values
+    already is on the API.
+    """
+
+    tenant = tenants["ambiguous"]
+
+    order_id, body = _paid_order(merchant_client, tenant)
+    attempt_id = _attempt_id(body)
+    nonce = _refund_nonce(body, attempt_id)
+
+    first = _refund(
+        merchant_client, tenant, order_id, attempt_id,
+        amount=50000, nonce=nonce,
+    )
+
+    assert first.status_code == 422, first.text
+
+    retry_key = _retry_key(first.text, attempt_id)
+
+    mismatched = _check_again(
+        merchant_client, tenant, order_id, attempt_id,
+        idempotency_key=retry_key, amount=60000,
+    )
+
+    assert mismatched.status_code == 422, mismatched.text
+    assert "already been used for a different request" in (
+        mismatched.text
+    )
+
+    assert (
+        _pending_reconciliation_count(migrator_engine, attempt_id)
+        == 1
+    )

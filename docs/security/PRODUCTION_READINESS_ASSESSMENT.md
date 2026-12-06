@@ -1038,7 +1038,7 @@ comparing the rendered pages — plus `X-Frame-Options: DENY`,
 deployment decision with nowhere to be deployed.
 **Dependencies:** G2. **Complexity: S** once G2 exists.
 
-#### G31. A pending refund has no settlement path — NARROWED, NOT CLOSED (Phase 7G.20)
+#### G31. A pending refund has no settlement path — CLOSED (Phase 7G.23)
 
 **Added 2026-11-29 (Phase 7G.17).** `app/services/refunds.py`
 exposes `settle_refund`, the runtime holds `UPDATE (status,
@@ -1115,14 +1115,73 @@ advisory lock, in its own namespace, taken before every call.
 Proven by a concurrency test with two real threads: exactly one
 settles, the other finds it already done.
 
-**The second half is still open, unchanged and undecided**:
-whether an unresolved refund should block the *payment*, not just
-the idempotency key, remains a money-path decision this phase did
-not make, the same way Phase 7G.17A left it. Also still open: the
-dashboard has no control to trigger a synchronize (it is an API
-endpoint only, matching where every other refund route already
-lives), and there is still no automatic, unattended application of
-a verified event — a merchant (or their integration) must ask.
+**Phase 7G.23: the stacking question is decided; a separate,
+previously-undiscovered defect is fixed.**
+
+The payment-level blocking question Phase 7G.17A and Phase 7G.20
+both left open — whether an unresolved refund should refuse a
+*new, distinct* refund on the same attempt, not merely a replay of
+the same key — was put to the product owner with the concrete cost
+of each answer in hand. **Decided: leave the behaviour unchanged.**
+A distinct idempotency key still opens its own independent
+reservation and proceeds independently. The reasoning recorded
+with the decision: the stored-balance `CHECK` on `payment_attempts
+.refunded_minor_units` bounds total exposure regardless of how many
+reservations are open at once — refunds can delay, accumulate, and
+go unresolved, but can never exceed the captured amount — and the
+two fixes below close the actual risk the stacking created, not the
+stacking itself. `test_a_new_key_after_an_unresolved_refund_holds_
+more` continues to pin exactly this behaviour; widening the
+guarantee remains a future, explicit choice, not a default.
+
+Separately, this phase's audit found a defect neither Phase 7G.17A
+nor Phase 7G.20 had recorded: **a reservation that reaches
+`requires_reconciliation` had no path back from that state at
+all.** The module's own docstring has said, since Phase 7G.17, that
+a retry calls `reconcile_refund` — a read — rather than
+`create_refund` again; in practice, a second request carrying the
+same idempotency key was refused the moment the held reservation
+was found, before that retry could ever happen. Nothing in the
+application — not a same-key retry, not `synchronize_refund` (which
+requires a `refund_id` a reservation at this status never gets),
+not any administrative tool, because none exists — could move such
+a reservation out of this state. It was also invisible: a
+`requires_reconciliation` reservation has no row in `payment_
+refunds`, because that row is written in phase three, which a
+reservation at this status never reaches, so a merchant comparing
+`refunded_minor_units` against the (empty) refunds table saw a
+number with no stated explanation.
+
+**Both halves are fixed.** `request_refund` now checks a held
+reservation's fingerprint against the incoming request: a matching
+fingerprint (a genuine retry) calls `provider.reconcile_refund`,
+never `create_refund`, and records a resolution through the same
+`_record_refund_outcome` path a fresh request uses; a mismatched
+fingerprint is still refused as `idempotency_key_reused`. A new,
+durable counter, `payment_attempts.pending_reconciliation_count`
+(migration `c2f84a9e71b3`), tracks how many of an attempt's
+reservations are currently stuck — incremented when one reaches
+`requires_reconciliation`, decremented only when a retry resolves
+it — and the order page now shows it ("Awaiting the provider: N
+refund(s) not yet confirmed") and offers a "check again" action
+against the exact stuck reservation immediately after a refund
+request comes back unresolved. Verified against the real sandbox
+provider: a same-key retry against a reservation the provider never
+stored anything for (`unavailable_before_accept`) correctly stays
+unresolved rather than inventing a resolution, opens no second
+reservation, and the counter stays at exactly one. The sandbox has
+no scenario that is ambiguous on first contact and answerable only
+on a later retry, so the "retry resolves to success" branch is
+exercised by code — the same `_record_refund_outcome` every
+successful and declined refund already exercises — rather than by
+an integration test; recorded as a simulator limitation, not an
+application gap.
+
+What remains is operational, not architectural, and deliberate: the
+dashboard's synchronize control (Phase 7G.22) and this phase's
+"check again" both require a merchant to ask — there is still no
+automatic, unattended application of a verified event, per the
+brief's own prohibition on unattended refund execution, not a gap.
 
 #### G32. Refunds are unreachable from the dashboard — IMPLEMENTED
 

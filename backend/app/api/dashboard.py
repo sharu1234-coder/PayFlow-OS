@@ -65,6 +65,7 @@ result, not a silent double charge.
 
 from __future__ import annotations
 
+import re
 import secrets
 import uuid
 from urllib.parse import parse_qsl
@@ -745,6 +746,7 @@ def _attempt_payload(
     *,
     organization_id: uuid.UUID,
     attempt,
+    retry: dict | None = None,
 ) -> dict:
     """One payment attempt, plus what the refund policy says
     about it.
@@ -752,6 +754,12 @@ def _attempt_payload(
     The policy functions are pure and take only the two stored
     integers; calling them here, once, is cheaper and safer than
     asking the template to recompute them.
+
+    ``retry`` carries the exact idempotency key a refund on
+    *this* attempt just came back ``RefundUnresolved`` under, so
+    the page can offer "check again" against the same reservation
+    instead of a fresh nonce starting a new one. See
+    ``create_refund_view``.
     """
 
     refundable = refundable_balance(
@@ -789,12 +797,21 @@ def _attempt_payload(
             attempt_id=attempt.attempt_id,
         ),
         "posture": posture.value,
+        # Held by a reservation this attempt's own refund rows
+        # cannot show: a `requires_reconciliation` reservation
+        # has no row in `payment_refunds` at all, because that
+        # row is written in a phase such a reservation never
+        # reaches. Phase 7G.23, gap G31's remaining half.
+        "pending_reconciliation_count": (
+            attempt.pending_reconciliation_count
+        ),
         # One fresh value per render, carried in a hidden field so
         # a double-click/resubmit of *this* rendering of the form
         # replays the same refund, while reloading the page and
         # submitting again states a new one. See
         # `create_refund_view`.
         "refund_nonce": secrets.token_hex(16),
+        "pending_retry": retry,
     }
 
 
@@ -809,6 +826,7 @@ def _order_response(
     notice: str = "",
     notice_tone: str = "",
     code: int = 200,
+    pending_retry: dict | None = None,
 ) -> Response:
     """Build the order page, fresh from the database.
 
@@ -817,6 +835,12 @@ def _order_response(
     (every failure branch of ``create_refund_view`` and
     ``synchronize_refund_view``) agree on exactly what a merchant
     sees.
+
+    ``pending_retry``, when given, names the one attempt whose
+    refund just came back ``RefundUnresolved`` and the exact
+    idempotency key it came back under, so that one attempt's
+    payload can offer a "check again" action against the same
+    reservation instead of a fresh nonce.
     """
 
     view = read_payment_order(
@@ -858,6 +882,13 @@ def _order_response(
                     db,
                     organization_id=organization_id,
                     attempt=attempt,
+                    retry=(
+                        pending_retry
+                        if pending_retry is not None
+                        and pending_retry["attempt_id"]
+                        == attempt.attempt_id
+                        else None
+                    ),
                 )
                 for attempt in view.attempts
             ],
@@ -1280,13 +1311,26 @@ def create_refund_view(
     amount = _integer(form, "amount_minor_units", 0)
     currency = _one(form, "currency").upper()
     reason = _one(form, "reason")
-    nonce = _one(form, "refund_nonce")
 
-    idempotency_key = "dashrf_" + uuid.uuid5(
-        uuid.NAMESPACE_OID,
-        f"{organization_id}:{attempt_id}:{amount}:"
-        f"{currency}:{reason}:{nonce}",
-    ).hex
+    # A "check again" submission (see the `RefundUnresolved`
+    # branch below and `_refund_control` in dashboard_pages.py)
+    # carries the exact key an earlier, still-unresolved request
+    # used, so this resubmission retries that same reservation
+    # instead of starting a new one. The ordinary refund form
+    # carries no such field, and derives one from a nonce the
+    # page minted fresh when it was rendered.
+    retry_key = _one(form, "idempotency_key")
+
+    if re.fullmatch(r"dashrf_[0-9a-f]{32}", retry_key):
+        idempotency_key = retry_key
+    else:
+        nonce = _one(form, "refund_nonce")
+
+        idempotency_key = "dashrf_" + uuid.uuid5(
+            uuid.NAMESPACE_OID,
+            f"{organization_id}:{attempt_id}:{amount}:"
+            f"{currency}:{reason}:{nonce}",
+        ).hex
 
     try:
         request_refund(
@@ -1337,13 +1381,20 @@ def create_refund_view(
             name=name,
             session_token=session_token,
             notice=(
-                "The provider did not confirm this refund. It "
-                "may still be applied once it is reconciled. Do "
-                "not submit this again with new values; reload "
-                "the page and check back."
+                "The provider did not confirm this refund yet. "
+                "The amount stays held against this payment. "
+                "Use “Check again” below once some time "
+                "has passed, rather than starting a new refund."
             ),
             notice_tone="refused",
             code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            pending_retry={
+                "attempt_id": attempt_id,
+                "amount_minor_units": amount,
+                "currency": currency,
+                "reason": reason,
+                "idempotency_key": idempotency_key,
+            },
         )
 
     except RefundRefused as refused:

@@ -86,9 +86,15 @@ COLUMN_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "REFERENCES")
 # able to move it. Still an EXACT set, so a third column fails
 # here -- which is what happened when this grant first landed,
 # and is the gate working.
+# Phase 7G.23 added the third. `pending_reconciliation_count` is
+# the durable count of this attempt's refund reservations stuck
+# at `requires_reconciliation` -- incremented and decremented by
+# the same service that already moves `refunded_minor_units`, so
+# the runtime needs the same write access to it.
 RUNTIME_ATTEMPT_UPDATE = frozenset({
     "status",
     "refunded_minor_units",
+    "pending_reconciliation_count",
 })
 
 # Phase 7G.16. The exact columns the runtime may change on a
@@ -913,7 +919,8 @@ def assert_runtime(conn, measured) -> None:
 
     check(
         "runtime's payment_attempts UPDATE is exactly "
-        "{status, refunded_minor_units} (7G.7 G16 closed)",
+        "{status, refunded_minor_units, "
+        "pending_reconciliation_count} (7G.7 G16 closed)",
         measured_update == RUNTIME_ATTEMPT_UPDATE,
         str(sorted(measured_update)),
     )
