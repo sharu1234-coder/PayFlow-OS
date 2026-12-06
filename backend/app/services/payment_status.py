@@ -40,7 +40,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.tenant_context import bind_tenant
@@ -49,7 +49,11 @@ from app.services.payment_principals import (
     PrincipalDenied,
     authorize_principal,
 )
-from app.models.payments import PaymentAttempt, PaymentOrder
+from app.models.payments import (
+    PaymentAttempt,
+    PaymentAttemptIdempotencyRecord,
+    PaymentOrder,
+)
 from app.payments.contracts import Money, PaymentState
 from app.payments.state_machine import OrderState, plan_order_state
 from app.services.payment_transitions import transition_history
@@ -128,6 +132,18 @@ class OrderStatusView:
     derived_state: OrderState
     created_at: datetime
     attempts: tuple[AttemptStatusView, ...]
+    #: How many of this order's payment-creation reservations are
+    #: stuck awaiting the provider, with no attempt recorded for
+    #: them at all. Phase 7G.24.
+    #:
+    #: ``initiate_provider_payment`` writes a `payment_attempts`
+    #: row only once an outcome is known (phase three); a provider
+    #: call whose outcome is unknown leaves the order's reservation
+    #: at `requires_reconciliation` and creates no attempt. Without
+    #: this count, that order is indistinguishable from one nobody
+    #: has tried to pay -- `derived_state` is a pure function of
+    #: `attempts`, and there are none.
+    pending_initiation_count: int
 
 
 def _validate_uuid(value, label: str) -> uuid.UUID:
@@ -385,6 +401,24 @@ def read_payment_order(
         for row in rows
     )
 
+    # A reservation this order holds for `create_payment` that
+    # reached `requires_reconciliation` and was never resolved.
+    # The literal is restated rather than imported from
+    # `payment_initiation`, the same way `refunds.py` restates
+    # its own copy of the same string: this module reads, and
+    # must not depend on, the service that writes.
+    pending_initiation_count = db.execute(
+        select(func.count())
+        .select_from(PaymentAttemptIdempotencyRecord)
+        .where(
+            PaymentAttemptIdempotencyRecord.organization_id
+            == organization_id,
+            PaymentAttemptIdempotencyRecord.order_id == order_id,
+            PaymentAttemptIdempotencyRecord.status
+            == "requires_reconciliation",
+        )
+    ).scalar_one()
+
     return OrderStatusView(
         order_id=order.id,
         organization_id=order.organization_id,
@@ -397,6 +431,7 @@ def read_payment_order(
         derived_state=plan_order_state(
             [item.state for item in attempts]
         ),
+        pending_initiation_count=pending_initiation_count,
         created_at=order.created_at,
         attempts=attempts,
     )

@@ -124,6 +124,13 @@ LAB_KEK_RING = parse_kek_ring(f"lkk1:{LAB_KEK_ENCODED}", "lkk1")
 TENANTS = {
     "shop": "success",
     "other": "declined",
+    # Phase 7G.24. The provider never stores anything for this
+    # scenario before raising, so `initiate_provider_payment`
+    # reaches `requires_reconciliation` with no attempt ever
+    # written -- the payment-side mirror of the refund gap Phase
+    # 7G.23 closed, used here to prove the dashboard's visibility
+    # fix for it rather than its (already-correct) recovery path.
+    "ambiguous": "unavailable_before_accept",
 }
 
 # A business name carrying markup and an apostrophe. It reaches
@@ -1814,6 +1821,88 @@ def test_a_declined_payment_tells_the_payer_they_were_not_charged(
         ).scalar_one()
 
     assert status == "failed"
+
+
+# ===============================================================
+# E2. A payment the provider never confirmed, Phase 7G.24
+# ===============================================================
+
+
+def test_an_unconfirmed_payment_is_visible_not_silent(
+    merchant_client,
+    tenants,
+    migrator_engine,
+):
+    """A defect discovered and closed in this phase.
+
+    ``initiate_provider_payment`` writes a ``payment_attempts``
+    row only once an outcome is known (phase three of its own
+    three-phase commit). A provider call whose outcome is
+    ambiguous leaves the order's reservation at
+    ``requires_reconciliation`` and creates no attempt at all --
+    so before this phase, this exact order was indistinguishable
+    on the dashboard from one nobody had ever tried to pay. It no
+    longer is, on both the order page and the list.
+
+    This is a visibility fix only. Recovery already worked: a
+    retry against the same reservation (the payer pressing "pay"
+    again, or a caller resubmitting the same idempotency key)
+    reconciles rather than re-creating, the precedent Phase
+    7G.23's refund retry copied. Nothing here changes that.
+    """
+
+    tenant = tenants["ambiguous"]
+
+    order_id, _ = _create_order(merchant_client, tenant)
+
+    token, _, _ = _create_checkout(
+        merchant_client,
+        tenant,
+        order_id,
+    )
+
+    response = _pay(merchant_client, token)
+
+    assert response.status_code == 200, response.text
+    assert "has not finished confirming" in response.text
+
+    with migrator_engine.begin() as connection:
+        attempts = connection.execute(
+            text(
+                "SELECT id FROM "
+                f"{SCHEMA}.payment_attempts "
+                "WHERE order_id = :order"
+            ),
+            {"order": order_id},
+        ).all()
+
+    # The whole point of the defect: no attempt was ever written.
+    assert attempts == []
+
+    order_page = merchant_client.get(
+        f"{_base(tenant)}/payments/{order_id}",
+        headers=_session_headers(tenant),
+    )
+
+    assert order_page.status_code == 200, order_page.text
+    assert (
+        "have not been confirmed by the provider yet"
+        in order_page.text
+    )
+    # Not the empty-order copy: this order was tried, not ignored.
+    assert "No payment attempted yet" not in order_page.text
+
+    list_page = merchant_client.get(
+        f"{_base(tenant)}/payments",
+        headers=_session_headers(tenant),
+    )
+
+    assert list_page.status_code == 200, list_page.text
+    assert "payment(s) unconfirmed" in list_page.text
+    assert (
+        "payment(s) on this page have not been confirmed"
+        in list_page.text
+    )
 
 
 # ===============================================================

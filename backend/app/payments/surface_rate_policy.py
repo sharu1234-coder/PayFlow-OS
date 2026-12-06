@@ -124,6 +124,8 @@ __all__ = [
     "SCOPE_RESEND_VERIFICATION_SOURCE",
     "SCOPE_MERCHANT_READ_ORG",
     "SCOPE_MERCHANT_READ_ACTOR",
+    "SCOPE_DASHBOARD_REFUND_ORG",
+    "SCOPE_DASHBOARD_REFUND_ACTOR",
     # Groups.
     "ORDER_SCOPES",
     "CHECKOUT_CREATE_SCOPES",
@@ -131,6 +133,7 @@ __all__ = [
     "CHECKOUT_SOURCE_SCOPES",
     "IDENTITY_SOURCE_SCOPES",
     "MERCHANT_READ_SCOPES",
+    "DASHBOARD_REFUND_SCOPES",
     "TENANT_SCOPES",
     "SOURCE_SCOPES",
     "DEFAULTS_BY_SCOPE",
@@ -179,12 +182,18 @@ SCOPE_RESEND_VERIFICATION_SOURCE = (
 SCOPE_MERCHANT_READ_ORG = rate_scopes.SCOPE_MERCHANT_READ_ORG
 SCOPE_MERCHANT_READ_ACTOR = rate_scopes.SCOPE_MERCHANT_READ_ACTOR
 
+SCOPE_DASHBOARD_REFUND_ORG = rate_scopes.SCOPE_DASHBOARD_REFUND_ORG
+SCOPE_DASHBOARD_REFUND_ACTOR = (
+    rate_scopes.SCOPE_DASHBOARD_REFUND_ACTOR
+)
+
 ORDER_SCOPES = rate_scopes.ORDER_SCOPES
 CHECKOUT_CREATE_SCOPES = rate_scopes.CHECKOUT_CREATE_SCOPES
 CHECKOUT_REQUEST_SCOPES = rate_scopes.CHECKOUT_REQUEST_SCOPES
 CHECKOUT_SOURCE_SCOPES = rate_scopes.CHECKOUT_SOURCE_SCOPES
 IDENTITY_SOURCE_SCOPES = rate_scopes.IDENTITY_SOURCE_SCOPES
 MERCHANT_READ_SCOPES = rate_scopes.MERCHANT_READ_SCOPES
+DASHBOARD_REFUND_SCOPES = rate_scopes.DASHBOARD_REFUND_SCOPES
 
 TENANT_SCOPES = rate_scopes.TENANT_SCOPES
 SOURCE_SCOPES = rate_scopes.SOURCE_SCOPES
@@ -265,6 +274,21 @@ _DEFAULTS = MappingProxyType(
         # on.
         SCOPE_MERCHANT_READ_ORG: (60, 300),
         SCOPE_MERCHANT_READ_ACTOR: (60, 150),
+        # Phase 7G.24, gap G29's dashboard item: the dashboard's
+        # refund-synchronize route, the one dashboard refund
+        # action `request_refund`'s own internal throttle does
+        # not already cover (that covers refund *creation*
+        # regardless of channel; see
+        # `app.api.dashboard.create_refund_view`'s comment for why
+        # it needed no second limiter). `synchronize_refund`
+        # applies evidence already verified and durably stored and
+        # never calls a provider -- the same reasoning Phase
+        # 7G.21 sized the API's own synchronize route by, bucketed
+        # with its reads rather than with money-moving writes. So
+        # this pair matches the merchant-read pair above, not the
+        # tighter refund pair.
+        SCOPE_DASHBOARD_REFUND_ORG: (60, 300),
+        SCOPE_DASHBOARD_REFUND_ACTOR: (60, 150),
     }
 )
 

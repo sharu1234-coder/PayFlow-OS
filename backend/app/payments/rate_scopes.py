@@ -73,6 +73,8 @@ __all__ = [
     "SCOPE_RESEND_VERIFICATION_SOURCE",
     "SCOPE_MERCHANT_READ_ORG",
     "SCOPE_MERCHANT_READ_ACTOR",
+    "SCOPE_DASHBOARD_REFUND_ORG",
+    "SCOPE_DASHBOARD_REFUND_ACTOR",
     "REFUND_SCOPES",
     "ORDER_SCOPES",
     "CHECKOUT_CREATE_SCOPES",
@@ -81,6 +83,7 @@ __all__ = [
     "LOGIN_SCOPES",
     "IDENTITY_SOURCE_SCOPES",
     "MERCHANT_READ_SCOPES",
+    "DASHBOARD_REFUND_SCOPES",
     "TENANT_SCOPES",
     "SOURCE_SCOPES",
     "ALL_SCOPES",
@@ -209,6 +212,39 @@ SCOPE_MERCHANT_READ_ACTOR = "merchant_read_actor"
 
 
 # ---------------------------------------------------------------
+# The dashboard's refund-synchronize route, Phase 7G.24
+# ---------------------------------------------------------------
+#
+# Gap G29's register named "the dashboard" as the one merchant
+# surface left uncovered after Phase 7G.21. Of its two refund
+# actions, only one actually needed a limiter here: requesting a
+# refund already runs through `request_refund`, whose own
+# internal throttle (`refund_org`/`refund_actor` in
+# `refund_rate_policy`) applies to every caller regardless of
+# channel -- a second, dashboard-only pair over the same two
+# dimensions would close no gap the first does not already close,
+# and Phase 7G.22 already recorded leaving it that way as a
+# deliberate choice. `synchronize_refund`, called directly by the
+# dashboard, has no such internal throttle of its own: the
+# merchant API's own synchronize route got one in Phase 7G.21
+# (shared with its reads), but that lives in the API route
+# handler the dashboard never passes through.
+#
+# One pair, named for the surface rather than the single route it
+# currently covers, so a future dashboard action with the same
+# gap -- verified-evidence-only, no provider call, no existing
+# service-level throttle -- can reuse it without a new migration.
+
+#: A whole tenant, across the dashboard's refund-synchronize
+#: route.
+SCOPE_DASHBOARD_REFUND_ORG = "dashboard_refund_org"
+
+#: One signed-in user. Tighter than the organization, the same
+#: reasoning every other actor-scoped bucket in this module uses.
+SCOPE_DASHBOARD_REFUND_ACTOR = "dashboard_refund_actor"
+
+
+# ---------------------------------------------------------------
 # Groups
 # ---------------------------------------------------------------
 
@@ -261,6 +297,12 @@ MERCHANT_READ_SCOPES = tuple(
     sorted((SCOPE_MERCHANT_READ_ORG, SCOPE_MERCHANT_READ_ACTOR))
 )
 
+DASHBOARD_REFUND_SCOPES = tuple(
+    sorted(
+        (SCOPE_DASHBOARD_REFUND_ORG, SCOPE_DASHBOARD_REFUND_ACTOR)
+    )
+)
+
 
 #: Every scope ``payflow.request_throttle_attempts`` admits.
 TENANT_SCOPES = tuple(
@@ -270,6 +312,7 @@ TENANT_SCOPES = tuple(
         + CHECKOUT_CREATE_SCOPES
         + CHECKOUT_REQUEST_SCOPES
         + MERCHANT_READ_SCOPES
+        + DASHBOARD_REFUND_SCOPES
     )
 )
 

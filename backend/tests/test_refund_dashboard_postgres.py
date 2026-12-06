@@ -61,6 +61,7 @@ from app.services import (
     refund_event_processing,
     refund_throttle,
     refunds as refunds_service,
+    surface_throttle,
 )
 from app.services.session_csrf import csrf_token_for_session
 from tests import _lab_target as lab
@@ -121,6 +122,7 @@ _SETTINGS_MODULES = (
     refunds_service,
     refund_event_processing,
     refund_throttle,
+    surface_throttle,
 )
 
 
@@ -131,6 +133,14 @@ def refund_dashboard_settings():
         sandbox_payment_attempts_enabled=True,
         sandbox_refunds_enabled=True,
         payment_transitions_enabled=True,
+        # Generous, not disabled: Phase 7G.24's dashboard throttle
+        # is exercised on its own terms below, with its own tight
+        # override local to that one test. Every other test in
+        # this module must not brush against the real default
+        # ceiling (20/10 per minute) just because several of them
+        # share one tenant's owner session.
+        dashboard_refund_org_rate_ceiling=10_000,
+        dashboard_refund_actor_rate_ceiling=10_000,
     )
 
     originals = {}
@@ -1186,3 +1196,114 @@ def test_a_mismatched_check_again_is_refused_not_resolved(
         _pending_reconciliation_count(migrator_engine, attempt_id)
         == 1
     )
+
+
+# ---------------------------------------------------------------
+# H. Phase 7G.24: the dashboard's refund-synchronize route is
+#    throttled
+# ---------------------------------------------------------------
+
+
+def test_a_throttled_synchronize_answers_429_with_retry_after(
+    merchant_client, tenants, migrator_engine, monkeypatch,
+):
+    """Gap G29's dashboard item, proved through the real route.
+
+    Requesting a refund needs no new limiter: `request_refund`'s
+    own internal throttle already covers it regardless of
+    channel, which is why the other tests in this file, run under
+    the real default ceiling the whole time, never hit it and
+    this file has no equivalent test for refund creation.
+    `synchronize_refund` is different -- it has no throttle of its
+    own, and the dashboard calls it directly, bypassing the
+    merchant API's own synchronize route (and that route's Phase
+    7G.21 limiter) entirely.
+
+    The module-wide shim raises this ceiling so every other test
+    in this file never brushes against it. This test lowers it
+    back down, locally, to prove the route is actually wired to
+    the limiter rather than merely importing it.
+
+    ``request_throttle_attempts`` is not part of this module's own
+    per-test cleanup (only payment artefacts are), and this tenant
+    is shared with every other refund test in the file -- so this
+    test clears exactly the two buckets it is about to pin, for
+    exactly this organization, before pinning them. Nothing else
+    in this table is touched.
+    """
+
+    tenant = tenants["stuck"]
+
+    with migrator_engine.begin() as connection:
+        connection.execute(
+            text(
+                f"DELETE FROM {SCHEMA}.request_throttle_attempts "
+                "WHERE organization_id = :org "
+                "AND scope IN "
+                "('dashboard_refund_org', 'dashboard_refund_actor')"
+            ),
+            {"org": tenant.organization_id},
+        )
+
+    order_id, body = _paid_order(merchant_client, tenant)
+    attempt_id = _attempt_id(body)
+    nonce = _refund_nonce(body, attempt_id)
+
+    requested = _refund(
+        merchant_client, tenant, order_id, attempt_id,
+        amount=50000, nonce=nonce,
+    )
+
+    assert requested.status_code == 303, requested.text
+
+    after_request = merchant_client.get(
+        f"{_base(tenant)}/payments/{order_id}",
+        headers=_session_headers(tenant),
+    ).text
+
+    match = re.search(
+        r'refunds/([0-9a-f-]{36})/synchronize',
+        after_request,
+    )
+
+    assert match is not None, after_request
+
+    refund_id = match.group(1)
+
+    def _synchronize():
+        return merchant_client.post(
+            f"{_base(tenant)}/payments/{order_id}"
+            f"/refunds/{refund_id}/synchronize",
+            headers=_form_headers(tenant),
+            content=f"csrf_token={_form_csrf(tenant)}",
+            follow_redirects=False,
+        )
+
+    tight = _Shim(
+        get_settings(),
+        sandbox_payment_attempts_enabled=True,
+        sandbox_refunds_enabled=True,
+        payment_transitions_enabled=True,
+        dashboard_refund_org_rate_ceiling=1,
+        dashboard_refund_actor_rate_ceiling=1,
+    )
+
+    monkeypatch.setattr(surface_throttle, "get_settings", lambda: tight)
+
+    first = _synchronize()
+
+    assert first.status_code == 303, first.text
+
+    second = _synchronize()
+
+    assert second.status_code == 429, second.text
+    assert "Retry-After" in second.headers
+    assert int(second.headers["Retry-After"]) >= 1
+    assert "Too many refund requests" in second.text
+
+    # Refused by the limiter before `synchronize_refund` ran: the
+    # refund stayed exactly as the first call left it.
+    rows = _refund_rows(migrator_engine, tenant.organization_id)
+
+    assert len(rows) == 1
+    assert rows[0].status == "pending"

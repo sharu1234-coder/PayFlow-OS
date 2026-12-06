@@ -204,6 +204,21 @@ class Settings(BaseSettings):
     merchant_read_actor_rate_window_seconds: int = 60
     merchant_read_actor_rate_ceiling: int = 150
 
+    # Phase 7G.24, gap G29's dashboard item. The dashboard's
+    # refund-synchronize route: applies verified evidence already
+    # durably stored, never calls a provider, so it is bucketed
+    # like the merchant API's own reads rather than like a
+    # money-moving write. Refund *creation* needs no entry here --
+    # `request_refund`'s own internal throttle already covers it
+    # regardless of channel.
+    dashboard_refund_rate_limit_enabled: bool = True
+
+    dashboard_refund_org_rate_window_seconds: int = 60
+    dashboard_refund_org_rate_ceiling: int = 300
+
+    dashboard_refund_actor_rate_window_seconds: int = 60
+    dashboard_refund_actor_rate_ceiling: int = 150
+
     # Provider credential encryption keys and the webhook
     # verifier's database URLs are deliberately NOT declared
     # here. They live on VerifierSettings in

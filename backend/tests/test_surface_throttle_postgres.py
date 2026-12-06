@@ -56,6 +56,8 @@ from app.payments.surface_rate_policy import (
     SCOPE_CHECKOUT_REQUEST_SESSION,
     SCOPE_CHECKOUT_SOURCE,
     SCOPE_CHECKOUT_UNRESOLVED,
+    SCOPE_DASHBOARD_REFUND_ACTOR,
+    SCOPE_DASHBOARD_REFUND_ORG,
     SCOPE_MERCHANT_READ_ACTOR,
     SCOPE_MERCHANT_READ_ORG,
     SCOPE_ORDER_ACTOR,
@@ -74,6 +76,7 @@ from app.services.surface_throttle import (
     enforce_checkout_create_limits,
     enforce_checkout_request_limit,
     enforce_checkout_source_limit,
+    enforce_dashboard_refund_limits,
     enforce_merchant_read_limits,
     enforce_order_create_limits,
     enforce_register_source_limit,
@@ -213,6 +216,7 @@ class Limits:
     checkout_rate_limit_enabled = True
     identity_rate_limit_enabled = True
     merchant_read_rate_limit_enabled = True
+    dashboard_refund_rate_limit_enabled = True
 
     def __init__(self, **ceilings):
         for scope in TENANT_SCOPES:
@@ -1463,4 +1467,143 @@ def test_merchant_read_switch_is_independent_of_order(
                 organization_id=tenants[0],
                 actor_subject="pf-sk-sbx-9999999999999999",
                 settings=order_limits,
+            )
+
+
+# ---------------------------------------------------------------
+# H. Phase 7G.24: the dashboard's refund-synchronize route
+#    (tenant tier). Refund *creation* needs no entry here --
+#    `request_refund`'s own internal throttle already covers it
+#    regardless of channel.
+# ---------------------------------------------------------------
+
+
+def test_dashboard_refund_admits_exactly_its_ceiling(
+    runtime_engine, owner_engine, tenants
+):
+    limits = Limits(dashboard_refund_org=2)
+
+    with Session(runtime_engine) as session:
+        for _ in range(2):
+            enforce_dashboard_refund_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                settings=limits,
+            )
+
+        with pytest.raises(RequestRateLimited) as raised:
+            enforce_dashboard_refund_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                settings=limits,
+            )
+
+    assert raised.value.scope == SCOPE_DASHBOARD_REFUND_ORG
+
+    with owner_engine.connect() as connection:
+        rows = _count(
+            connection,
+            TENANT_TABLE,
+            scope=SCOPE_DASHBOARD_REFUND_ORG,
+            subject=str(tenants[0]).lower(),
+        )
+
+    assert rows == 3
+
+
+def test_dashboard_refund_actor_ceiling_is_independent_of_org(
+    runtime_engine, tenants
+):
+    """The unit of compromise is a session, not the account."""
+
+    actor = str(uuid.uuid4())
+    limits = Limits(dashboard_refund_actor=1)
+
+    with Session(runtime_engine) as session:
+        enforce_dashboard_refund_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject=actor,
+            settings=limits,
+        )
+
+        with pytest.raises(RequestRateLimited) as raised:
+            enforce_dashboard_refund_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=actor,
+                settings=limits,
+            )
+
+    assert raised.value.scope == SCOPE_DASHBOARD_REFUND_ACTOR
+
+
+def test_one_tenant_cannot_fill_anothers_dashboard_refund_bucket(
+    runtime_engine, tenants
+):
+    limits = Limits(dashboard_refund_org=1)
+
+    with Session(runtime_engine) as session:
+        enforce_dashboard_refund_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject=str(uuid.uuid4()),
+            settings=limits,
+        )
+
+        # The second tenant's own bucket is untouched.
+        enforce_dashboard_refund_limits(
+            session,
+            organization_id=tenants[1],
+            actor_subject=str(uuid.uuid4()),
+            settings=limits,
+        )
+
+
+def test_dashboard_refund_switch_is_independent_of_merchant_read(
+    runtime_engine, owner_engine, tenants
+):
+    class DashboardRefundOff(Limits):
+        dashboard_refund_rate_limit_enabled = False
+
+    limits = DashboardRefundOff(dashboard_refund_org=1)
+
+    with Session(runtime_engine) as session:
+        for _ in range(3):
+            enforce_dashboard_refund_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject=str(uuid.uuid4()),
+                settings=limits,
+            )
+
+    with owner_engine.connect() as connection:
+        rows = _count(
+            connection,
+            TENANT_TABLE,
+            scope=SCOPE_DASHBOARD_REFUND_ORG,
+            subject=str(tenants[0]).lower(),
+        )
+
+    assert rows == 0
+
+    # The merchant-read switch is independent and still on.
+    read_limits = Limits(merchant_read_org=1)
+
+    with Session(runtime_engine) as session:
+        enforce_merchant_read_limits(
+            session,
+            organization_id=tenants[0],
+            actor_subject="pf-sk-sbx-9999999999999999",
+            settings=read_limits,
+        )
+
+        with pytest.raises(RequestRateLimited):
+            enforce_merchant_read_limits(
+                session,
+                organization_id=tenants[0],
+                actor_subject="pf-sk-sbx-9999999999999999",
+                settings=read_limits,
             )

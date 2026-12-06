@@ -93,6 +93,14 @@ source_widen_migration = _load(
     "a8f3e61c9d52_widen_source_throttle_identity_scopes.py"
 )
 
+# Phase 7G.24 widened the tenant-scoped CHECK a third time, for
+# the dashboard's two refund-write routes. This is the authority
+# for the current, post-7G.24 set; the two tenant migrations
+# above are history and still name what they always named.
+tenant_dashboard_widen_migration = _load(
+    "3fa06a73e476_widen_request_throttle_dashboard_refund.py"
+)
+
 
 # ---------------------------------------------------------------
 # A. The vocabularies, three ways
@@ -104,17 +112,24 @@ def test_the_tenant_vocabulary_agrees_three_ways():
 
     assert TENANT_SCOPES == rate_scopes.TENANT_SCOPES
     assert TENANT_SCOPES == TENANT_TABLE_SCOPES
-    assert TENANT_SCOPES == tenant_widen_migration.NEW_SCOPES
+    assert TENANT_SCOPES == tenant_dashboard_widen_migration.NEW_SCOPES
 
     # Phase 7G.19's own widening still names exactly what it did;
-    # Phase 7G.21's delta over it is exactly the two it added.
+    # Phase 7G.21's delta over it is exactly the two it added, and
+    # Phase 7G.24's delta over 7G.21 is exactly its own two.
     assert set(TENANT_SCOPES) - set(tenant_migration.NEW_SCOPES) == {
+        "dashboard_refund_actor",
+        "dashboard_refund_org",
         "merchant_read_actor",
         "merchant_read_org",
     }
     assert (
         tenant_migration.NEW_SCOPES
         == tenant_widen_migration.PREVIOUS_SCOPES
+    )
+    assert (
+        tenant_widen_migration.NEW_SCOPES
+        == tenant_dashboard_widen_migration.PREVIOUS_SCOPES
     )
 
 
@@ -142,6 +157,8 @@ def test_the_tenant_vocabulary_is_spelled_out_once():
         "checkout_create_order",
         "checkout_create_org",
         "checkout_request_session",
+        "dashboard_refund_actor",
+        "dashboard_refund_org",
         "merchant_read_actor",
         "merchant_read_org",
         "order_actor",
@@ -306,7 +323,7 @@ def test_every_new_scope_has_a_default():
         SCOPE_CHECKOUT_UNRESOLVED,
     } | set(rate_scopes.IDENTITY_SOURCE_SCOPES) | set(
         rate_scopes.MERCHANT_READ_SCOPES
-    )
+    ) | set(rate_scopes.DASHBOARD_REFUND_SCOPES)
 
     assert set(DEFAULTS_BY_SCOPE) == expected
 

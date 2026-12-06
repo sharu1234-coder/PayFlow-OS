@@ -125,6 +125,8 @@ from app.payments.surface_rate_policy import (
     SCOPE_CHECKOUT_REQUEST_SESSION,
     SCOPE_CHECKOUT_SOURCE,
     SCOPE_CHECKOUT_UNRESOLVED,
+    SCOPE_DASHBOARD_REFUND_ACTOR,
+    SCOPE_DASHBOARD_REFUND_ORG,
     SCOPE_MERCHANT_READ_ACTOR,
     SCOPE_MERCHANT_READ_ORG,
     SCOPE_ORDER_ACTOR,
@@ -160,6 +162,7 @@ __all__ = [
     "enforce_order_create_limits",
     "record_order_denial",
     "enforce_merchant_read_limits",
+    "enforce_dashboard_refund_limits",
     "enforce_checkout_create_limits",
     "enforce_checkout_request_limit",
     "enforce_checkout_source_limit",
@@ -628,6 +631,70 @@ def enforce_merchant_read_limits(
         counted=(
             SCOPE_MERCHANT_READ_ORG,
             SCOPE_MERCHANT_READ_ACTOR,
+        ),
+        settings=settings,
+        now=now,
+    )
+
+
+# ---------------------------------------------------------------
+# Dashboard refund writes, Phase 7G.24
+# ---------------------------------------------------------------
+
+SURFACE_DASHBOARD_REFUND = "dashboard_refund"
+
+
+def enforce_dashboard_refund_limits(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    actor_subject: str,
+    settings=None,
+    now: datetime | None = None,
+) -> None:
+    """Admit one dashboard refund-synchronize call, or refuse it.
+
+    Gap G29's dashboard item. Named for the surface rather than
+    the one route it currently guards: requesting a refund needs
+    no call here, because `request_refund`'s own internal throttle
+    already covers every caller regardless of channel (Phase
+    7G.22 recorded that as deliberate, not an oversight). This
+    guards `synchronize_refund`, which the dashboard calls
+    directly and which has no throttle of its own -- the merchant
+    API's equivalent route got one in Phase 7G.21, but as part of
+    its own route handler, which the dashboard never passes
+    through.
+
+    **Commits**, and therefore ends any tenant binding the caller
+    held. The caller must re-bind, or call a service that binds
+    for itself -- the route this guards already does, through the
+    refund-event-processing call that follows.
+
+    Runs after authorization and CSRF, for the same reason
+    :func:`enforce_order_create_limits` does: a limiter keyed on
+    an organization the caller has not proved it may act for
+    would itself be a tenant-isolation hole.
+    """
+
+    settings = settings if settings is not None else get_settings()
+
+    if not _enabled(settings, "dashboard_refund_rate_limit_enabled"):
+        _disabled(SURFACE_DASHBOARD_REFUND)
+        return
+
+    _validate_subject(actor_subject, "actor_subject")
+
+    _enforce_tenant_scoped(
+        db,
+        surface=SURFACE_DASHBOARD_REFUND,
+        organization_id=organization_id,
+        subjects={
+            SCOPE_DASHBOARD_REFUND_ORG: str(organization_id).lower(),
+            SCOPE_DASHBOARD_REFUND_ACTOR: actor_subject.lower(),
+        },
+        counted=(
+            SCOPE_DASHBOARD_REFUND_ORG,
+            SCOPE_DASHBOARD_REFUND_ACTOR,
         ),
         settings=settings,
         now=now,

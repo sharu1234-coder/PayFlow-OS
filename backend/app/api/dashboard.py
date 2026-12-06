@@ -178,6 +178,11 @@ from app.services.session_csrf import (
     csrf_token_for_session,
     valid_csrf_token,
 )
+from app.services.surface_throttle import (
+    RequestRateLimited,
+    RequestThrottleUnavailable,
+    enforce_dashboard_refund_limits,
+)
 from app.web import dashboard_pages as pages
 from app.web.layout import apply_security_headers
 
@@ -534,6 +539,12 @@ def payments_view(
                     "derived_status": order.derived_status,
                     "payment_count": order.payment_count,
                     "created_at": order.created_at,
+                    "pending_initiation_count": (
+                        order.pending_initiation_count
+                    ),
+                    "pending_reconciliation_count": (
+                        order.pending_reconciliation_count
+                    ),
                 }
                 for order in orders
             ],
@@ -876,6 +887,9 @@ def _order_response(
                 "status": view.status,
                 "derived_status": view.derived_state.value,
                 "created_at": view.created_at,
+                "pending_initiation_count": (
+                    view.pending_initiation_count
+                ),
             },
             payments=[
                 _attempt_payload(
@@ -1308,6 +1322,16 @@ def create_refund_view(
             code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         )
 
+    # No limiter call here, deliberately: `request_refund` below
+    # already enforces `refund_org`/`refund_actor`/`refund_payment`
+    # on every caller regardless of channel, keyed by exactly this
+    # organization and this signed-in user's id for a dashboard
+    # principal (`refunds._actor`). A second, dashboard-only pair
+    # over the same two dimensions would not close any gap the
+    # first does not already close -- Phase 7G.22 already recorded
+    # this as a deliberate choice, not an oversight, and this phase
+    # does not reopen it without evidence of one.
+
     amount = _integer(form, "amount_minor_units", 0)
     currency = _one(form, "currency").upper()
     reason = _one(form, "reason")
@@ -1511,6 +1535,45 @@ def synchronize_refund_view(
             notice_tone="refused",
             code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         )
+
+    try:
+        enforce_dashboard_refund_limits(
+            db,
+            organization_id=organization_id,
+            actor_subject=str(user.id),
+        )
+
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        response = _order_response(
+            db,
+            user=user,
+            organization_id=organization_id,
+            order_id=order_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "Too many refund requests just now. Wait a "
+                "moment and try again."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
+        response.headers["Retry-After"] = str(
+            max(1, int(limited.retry_after_seconds))
+        )
+
+        return response
+
+    except RequestThrottleUnavailable:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
 
     try:
         synchronize_refund(
@@ -2151,6 +2214,7 @@ def webhooks_view(
                     ),
                     "status": row.status,
                     "received_at": row.received_at,
+                    "processed_at": row.processed_at,
                 }
                 for row in deliveries
             ],

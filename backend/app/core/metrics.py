@@ -633,6 +633,11 @@ SURFACE_THROTTLE = counter(
             # Phase 7G.21. The merchant API's remaining
             # unlimited reads, shared across all of them.
             "merchant_read",
+            # Phase 7G.24, gap G29's dashboard item. The
+            # dashboard's refund-synchronize route; refund
+            # creation is already covered by `request_refund`'s
+            # own internal throttle regardless of channel.
+            "dashboard_refund",
         ),
         "decision": (
             # Admitted.

@@ -49,7 +49,11 @@ from sqlalchemy.orm import Session
 
 from app.core.tenant_context import bind_tenant
 from app.models.credentials import ProviderWebhookEndpoint
-from app.models.payments import PaymentAttempt, PaymentOrder
+from app.models.payments import (
+    PaymentAttempt,
+    PaymentAttemptIdempotencyRecord,
+    PaymentOrder,
+)
 from app.models.webhooks import VerifiedProviderEvent
 from app.payments.contracts import PaymentState
 from app.payments.state_machine import plan_order_state
@@ -119,6 +123,17 @@ class OrderRow:
     derived_status: str
     payment_count: int
     created_at: datetime
+    #: How many of this order's payment-creation reservations are
+    #: stuck awaiting the provider, with no attempt to show for
+    #: them. Phase 7G.24. See `payment_status.OrderStatusView`'s
+    #: own field of the same name for why this exists.
+    pending_initiation_count: int
+    #: How many of this order's refund reservations are stuck
+    #: awaiting the provider, summed across its attempts. Phase
+    #: 7G.24, reusing Phase 7G.23's per-attempt counter so an
+    #: operator can see where the backlog is without opening every
+    #: order in it.
+    pending_reconciliation_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +249,46 @@ def orders_statement(
         .scalar_subquery()
     )
 
+    # Phase 7G.24. Reuses Phase 7G.23's per-attempt counter,
+    # summed across the order, so the backlog this order carries
+    # is visible from the list rather than only after opening it.
+    # `coalesce` because `SUM` over no rows is NULL, not zero, and
+    # an order with no attempts has no backlog to report.
+    pending_reconciliation_count = (
+        select(
+            func.coalesce(
+                func.sum(PaymentAttempt.pending_reconciliation_count),
+                0,
+            )
+        )
+        .where(
+            PaymentAttempt.organization_id == organization_id,
+            PaymentAttempt.order_id == PaymentOrder.id,
+        )
+        .correlate(PaymentOrder)
+        .scalar_subquery()
+    )
+
+    # A payment-creation reservation stuck at
+    # `requires_reconciliation` with no attempt to show for it --
+    # see `payment_status.OrderStatusView.pending_initiation_count`
+    # for why this is read from the reservation table rather than
+    # from `payment_attempts`.
+    pending_initiation_count = (
+        select(func.count())
+        .select_from(PaymentAttemptIdempotencyRecord)
+        .where(
+            PaymentAttemptIdempotencyRecord.organization_id
+            == organization_id,
+            PaymentAttemptIdempotencyRecord.order_id
+            == PaymentOrder.id,
+            PaymentAttemptIdempotencyRecord.status
+            == "requires_reconciliation",
+        )
+        .correlate(PaymentOrder)
+        .scalar_subquery()
+    )
+
     statement = (
         select(
             PaymentOrder.id,
@@ -243,6 +298,12 @@ def orders_statement(
             PaymentOrder.status,
             PaymentOrder.created_at,
             payment_count.label("payment_count"),
+            pending_initiation_count.label(
+                "pending_initiation_count"
+            ),
+            pending_reconciliation_count.label(
+                "pending_reconciliation_count"
+            ),
         )
         .where(PaymentOrder.organization_id == organization_id)
         .order_by(PaymentOrder.created_at.desc())
@@ -357,6 +418,12 @@ def list_orders(
             ),
             payment_count=row.payment_count,
             created_at=row.created_at,
+            pending_initiation_count=(
+                row.pending_initiation_count
+            ),
+            pending_reconciliation_count=(
+                row.pending_reconciliation_count
+            ),
         )
         for row in rows
     )

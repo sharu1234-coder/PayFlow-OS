@@ -1373,6 +1373,52 @@ def test_the_webhook_rotation_prerequisite_is_stated():
     assert "WEBHOOK_ROTATION_PREREQUISITE" in code
 
 
+def test_a_delivery_states_whether_it_was_processed():
+    """Gap G30's cluster, Phase 7G.24.
+
+    `WebhookDeliveryRow` has carried `processed_at` since before
+    this phase; the dashboard page just never rendered it, so a
+    merchant could not tell a delivery that arrived and was
+    applied from one that arrived and is still sitting there.
+    """
+
+    from datetime import datetime, timezone
+
+    from app.web.dashboard_pages import webhooks_page
+
+    now = datetime(2026, 12, 6, 9, 0, tzinfo=timezone.utc)
+
+    body = str(
+        webhooks_page(
+            organization_name="Anand & Co",
+            base="/dashboard/abc",
+            endpoints=[],
+            deliveries=[
+                {
+                    "event_type": "payment.succeeded",
+                    "provider_object_id": "sim_pay_" + "a" * 32,
+                    "status": "processed",
+                    "received_at": now,
+                    "processed_at": now,
+                },
+                {
+                    "event_type": "refund.pending",
+                    "provider_object_id": "sim_ref_" + "b" * 32,
+                    "status": "received",
+                    "received_at": now,
+                    "processed_at": None,
+                },
+            ],
+            rotation_prerequisite="operator privilege key",
+        )
+    )
+
+    assert "Not yet processed" in body
+
+    # The processed one shows a real moment, not the placeholder.
+    assert body.count("Not yet processed") == 1
+
+
 def test_the_overview_never_selects_a_provider_secret():
     """The merchant runtime holds no privilege on that table.
 
@@ -1481,6 +1527,8 @@ def _every_page():
         "derived_status": "paid",
         "created_at": now,
         "payment_count": 1,
+        "pending_initiation_count": 0,
+        "pending_reconciliation_count": 0,
     }
 
     payment = {
@@ -1600,6 +1648,7 @@ def _every_page():
                     "provider_object_id": "sim_pay_" + "a" * 32,
                     "status": "processed",
                     "received_at": now,
+                    "processed_at": now,
                 }
             ],
             rotation_prerequisite="operator privilege key",
@@ -1906,6 +1955,7 @@ def test_the_merchant_is_told_nothing_is_deducted():
                 "status": "paid",
                 "derived_status": "paid",
                 "created_at": now,
+                "pending_initiation_count": 0,
             },
             payments=[],
             sessions=[],

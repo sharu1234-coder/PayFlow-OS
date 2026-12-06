@@ -432,6 +432,7 @@ def payments_page(
                 '<td class="num">{amount}</td>'
                 "<td>{state}</td>"
                 '<td class="num">{payments}</td>'
+                "<td>{review}</td>"
                 "<td>{created}</td>"
                 "</tr>",
                 href=f"{base}/payments/{order['id']}",
@@ -442,6 +443,7 @@ def payments_page(
                 ),
                 state=_tag(order["derived_status"]),
                 payments=order["payment_count"],
+                review=_needs_review_badge(order),
                 created=_moment(order["created_at"]),
             )
             for order in orders
@@ -456,6 +458,7 @@ def payments_page(
             '<th class="num">Amount</th>'
             "<th>State</th>"
             '<th class="num">Payments</th>'
+            "<th>Needs review</th>"
             "<th>Created</th>"
             "</tr></thead>"
             "<tbody>{rows}</tbody>"
@@ -477,6 +480,41 @@ def payments_page(
             "one below, then make a checkout link and open it to "
             "pay it yourself in the sandbox.",
         )
+
+    # Phase 7G.24. A total across this page's orders, so backlog
+    # is visible without opening each one. Two independent counts,
+    # never added together: a payment the provider has not
+    # confirmed and a refund it has not confirmed are different
+    # facts about different money, and a merged number would blur
+    # them into one the merchant could not act on.
+    pending_initiation_total = sum(
+        order["pending_initiation_count"] for order in orders
+    )
+    pending_reconciliation_total = sum(
+        order["pending_reconciliation_count"] for order in orders
+    )
+
+    backlog_lines = []
+
+    if pending_initiation_total > 0:
+        backlog_lines.append(
+            "{} payment(s) on this page have not been confirmed "
+            "by the provider yet.".format(pending_initiation_total)
+        )
+
+    if pending_reconciliation_total > 0:
+        backlog_lines.append(
+            "{} refund(s) on this page are still awaiting "
+            "provider confirmation.".format(
+                pending_reconciliation_total
+            )
+        )
+
+    backlog_notice = (
+        _notice(" ".join(backlog_lines), tone="refused")
+        if backlog_lines
+        else Markup("")
+    )
 
     form = html(
         '<form class="stack" method="post" '
@@ -527,10 +565,45 @@ def payments_page(
         heading="Payments",
         body=join([
             _notice(notice, tone=notice_tone),
+            backlog_notice,
             filters,
             table,
             form,
         ]),
+    )
+
+
+def _needs_review_badge(order) -> Markup:
+    """One order's row, for the "Needs review" column.
+
+    Two independent counts, shown as two independent lines rather
+    than merged into one word: a payment and a refund the provider
+    has not confirmed are different facts, and collapsing them
+    would ask a merchant to click through to find out which.
+    """
+
+    lines = []
+
+    if order["pending_initiation_count"] > 0:
+        lines.append(
+            "{} payment(s) unconfirmed".format(
+                order["pending_initiation_count"]
+            )
+        )
+
+    if order["pending_reconciliation_count"] > 0:
+        lines.append(
+            "{} refund(s) unconfirmed".format(
+                order["pending_reconciliation_count"]
+            )
+        )
+
+    if not lines:
+        return Markup("")
+
+    return html(
+        '<span class="tag tag--pending">{label}</span>',
+        label="; ".join(lines),
     )
 
 
@@ -813,6 +886,23 @@ def order_page(
     else:
         disagreement = Markup("")
 
+    pending_initiation = order["pending_initiation_count"]
+
+    if pending_initiation > 0:
+        awaiting_payment = _notice(
+            "{} payment attempt(s) on this order have not been "
+            "confirmed by the provider yet. The outcome is "
+            "unknown -- this is not the same as a failed "
+            "payment, and nothing here assumes it is. No new "
+            "attempt is needed: the payer retrying the same "
+            "checkout link, or your own next request with the "
+            "same reference, resolves it automatically once the "
+            "provider answers.".format(pending_initiation),
+            tone="refused",
+        )
+    else:
+        awaiting_payment = Markup("")
+
     if payments:
         history = join([
             html(
@@ -878,6 +968,17 @@ def order_page(
             )
             for payment in payments
         ])
+    elif pending_initiation > 0:
+        # Not "No payment attempted yet": one was, and the notice
+        # above already says so. This empty state would otherwise
+        # contradict it, telling the merchant to make a link when
+        # one was already used.
+        history = _empty(
+            "Waiting on the provider",
+            "A payment was attempted and the provider has not "
+            "confirmed it yet. Nothing more to do here until it "
+            "resolves -- see the notice above.",
+        )
     else:
         history = _empty(
             "No payment attempted yet",
@@ -1001,6 +1102,7 @@ def order_page(
         body=join([
             _notice(notice, tone=notice_tone),
             disagreement,
+            awaiting_payment,
             html(
                 '<dl class="statement">{}</dl>',
                 join(rows),
@@ -1585,7 +1687,8 @@ def webhooks_page(
             html(
                 "<tr><td>{kind}</td>"
                 '<td><span class="mono">{object_id}</span></td>'
-                "<td>{state}</td><td>{received}</td></tr>",
+                "<td>{state}</td><td>{received}</td>"
+                "<td>{processed}</td></tr>",
                 kind=delivery["event_type"],
                 object_id=delivery["provider_object_id"],
                 state=_tag(
@@ -1594,6 +1697,18 @@ def webhooks_page(
                     else "processing"
                 ),
                 received=_moment(delivery["received_at"]),
+                # Phase 7G.24. A verified delivery with a received
+                # time and no processed one is sitting unapplied --
+                # not because it failed, but because nothing has
+                # asked to apply it yet (synchronize is a merchant
+                # action, not automatic). Said plainly rather than
+                # left blank, which would read as a missing value
+                # rather than a true "not yet".
+                processed=(
+                    _moment(delivery["processed_at"])
+                    if delivery["processed_at"] is not None
+                    else "Not yet processed"
+                ),
             )
             for delivery in deliveries
         ])
@@ -1604,7 +1719,8 @@ def webhooks_page(
             "we verified. Every one was signature-checked before "
             "it was recorded.</caption>"
             "<thead><tr><th>Event</th><th>Payment reference</th>"
-            "<th>State</th><th>Received</th></tr></thead>"
+            "<th>State</th><th>Received</th>"
+            "<th>Processed</th></tr></thead>"
             "<tbody>{rows}</tbody></table></div>",
             count=len(deliveries),
             rows=delivery_rows,

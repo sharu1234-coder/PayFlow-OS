@@ -407,7 +407,37 @@ The original finding follows, unedited.
   timed restore drill, and retention under an approved policy.
 - **Dependencies:** G2. **Complexity: M.**
 
-#### G8. Nothing is observable — NOT IMPLEMENTED
+#### G8. Nothing is observable — NARROWED, NOT CLOSED (Phase 7G.11, stated here Phase 7G.24)
+
+**The original finding below is stale and was never corrected
+when the work landed.** Phase 7G.11 built
+`app/core/observability.py` (structured JSON logs, a validated
+request-correlation-ID middleware, field redaction) and
+`app/core/metrics.py` (a bounded in-process counter/histogram
+registry: logins, orders, attempts, transitions, refunds,
+throttling, webhooks, credential operations, audit writes,
+database failures, internal errors, health checks --
+`app/api/health.py`'s `/diagnostics` route already exposes a full
+snapshot of it). Both are wired into `app/main.py` and
+`app/verifier_main.py` and used throughout the service layer.
+Measured during this phase's audit, not assumed: `grep -rn
+"CorrelationIdMiddleware\|configure_logging" backend/app` returns
+17 files, not three.
+
+What is still genuinely missing, and still blocked exactly the
+way the original finding said: a metrics *endpoint* reachable
+outside development (`/diagnostics` refuses itself and is refused
+again by the release gate outside `development`, deliberately --
+a diagnostic surface reachable in production is a reconnaissance
+surface, and exposing it safely needs real environment separation
+and authentication, which needs G2), dashboards, alerts on named
+conditions, named on-call owners, and a tabletop drill.
+`docs/INCIDENT_RESPONSE.md` remains **PLANNED**.
+
+The original finding follows, unedited, as a record of what was
+true in Phase 7G.7.
+
+---
 
 - **Where:** application logging exists in exactly three modules
   (`app/api/auth.py`, `app/api/provider_webhooks.py`,
@@ -612,7 +642,22 @@ The original finding follows, unedited.
   table and payload guard.
 - **Dependencies:** none. **Complexity: M.**
 
-#### G15. No structured logging or correlation IDs — NOT IMPLEMENTED
+#### G15. No structured logging or correlation IDs — CLOSED (Phase 7G.11, stated here Phase 7G.24)
+
+**This entry was never updated when the work landed; it is
+corrected now rather than left to mislead a future reader.**
+`app/core/observability.py` is exactly the remediation this entry
+asked for: one `configure_logging()` for both entrypoints, a
+`CorrelationIdMiddleware` that mints or validates a request ID and
+returns it on every response, and `redact()` applied to every
+structured field before it is emitted -- all pinned by
+`test_observability.py` and `test_instrumentation.py`. See G8 for
+what observability still needs that this does not provide
+(dashboards, alerts, a production-safe metrics endpoint).
+
+The original finding follows, unedited.
+
+---
 
 - **Where:** see G8. The webhook route uses `extra={...}` fields,
   which is the right shape, but nothing configures a structured
@@ -1015,6 +1060,63 @@ merchant surface" because it remains true:**
   killing every instance, the opposite of what Phase 7G.11 built
   these routes to avoid.
 
+**NARROWED FURTHER, by Phase 7G.24.** Of the dashboard's two
+refund actions, only one was actually a gap. Requesting a refund
+already runs through `request_refund`, whose own internal throttle
+(`refund_org`/`refund_actor`, Phase 7G.18) applies to every caller
+regardless of channel and is keyed, for a dashboard principal, by
+exactly this organization and this signed-in user's id --
+Phase 7G.22 already recorded leaving the dashboard with no second
+limiter over the same route as a deliberate choice, and this phase
+confirmed rather than reopened it. Replaying verified refund events
+for one (`synchronize_refund`) is different: the dashboard calls it
+directly, bypassing the merchant API's own synchronize route and
+that route's Phase 7G.21 limiter entirely, and the service function
+itself enforces nothing. That route now carries a limiter of the
+same shape as every other surface here -- one pair of tenant-scoped
+buckets (`dashboard_refund_org`, `dashboard_refund_actor`) over
+`request_throttle_attempts`, reusing `_enforce_tenant_scoped`
+unchanged -- sized like the merchant-read pair on the same page
+(300/minute per organization, 150/minute per signed-in user) rather
+than like the refund pair, because synchronizing applies evidence
+already verified and durably stored and never calls a provider,
+the same reasoning Phase 7G.21 sized the API's own synchronize
+route by.
+
+A full global rate-limiting audit was run this phase covering
+multi-instance behaviour, database-outage behaviour, checkout
+card-testing resistance, and idempotency-key misuse. Beyond the
+dashboard item above, it found no new gap: concurrent-worker
+serialization, fail-closed behaviour on a limiter-table failure,
+and the asymmetric tenant/tenant-less split all measured exactly
+as the prior phases' reports describe. The audit's full findings
+are in `PHASE_7G_24_IMPLEMENTATION_REPORT.md` §2.
+
+**What is STILL not covered, and G29's title still says "any
+merchant surface" because it remains true:**
+
+- **The dashboard's read routes** (the order list, one order).
+  Session-authenticated and still unlimited. Unlike
+  synchronize, these were deliberately left alone: the threat
+  this module defends against is a leaked or hijacked session
+  driving unbounded financial writes, and one human reading
+  their own orders is a different problem with a different
+  cost, not a security gap this phase found evidence
+  for.
+- **Global cross-tenant burst protection.** Still not implemented,
+  for the same reason recorded in every prior phase: it needs
+  state outside the tenant policy, a shared store, a new
+  dependency. Re-examined this phase rather than merely repeated:
+  the one dependency-free alternative, a per-worker in-process
+  concurrency ceiling, was considered and rejected again, for the
+  reason this module's own docstring already gives -- it reports
+  one number while admitting `workers × capacity`, which is "the
+  kind of control that reads as protection and is not."
+- **Carding and card-cracking the hosted checkout as an oracle.**
+  Unchanged; rate limiting does not address it and this phase does
+  not claim it does.
+- **`/health/*`.** Unchanged, and correctly so.
+
 #### G30. The hosted checkout shares an origin with the dashboard — NOT IMPLEMENTED
 
 **Added 2026-11-28 (Phase 7G.16).** `/checkout/{token}` and
@@ -1037,6 +1139,18 @@ comparing the rendered pages — plus `X-Frame-Options: DENY`,
 **Remediation.** A separate origin for the checkout, which is a
 deployment decision with nowhere to be deployed.
 **Dependencies:** G2. **Complexity: S** once G2 exists.
+
+**A naming note, Phase 7G.24.** The phase brief that produced the
+rest of this section's updates labelled its payment-operations and
+reliability audit "G30," describing payment-lifecycle
+observability, webhook reliability and reconciliation visibility.
+None of that is what this register's actual G30 is -- origin
+separation, blocked on G2 -- and this document does not reinterpret
+either one to make them match. The brief's intended scope is real
+work and is recorded under G29 (the dashboard-throttling piece),
+G31 (unchanged, already closed), and the new G33 below; this G30
+entry is untouched and remains exactly the deployment-origin gap it
+always was.
 
 #### G31. A pending refund has no settlement path — CLOSED (Phase 7G.23)
 
@@ -1247,6 +1361,88 @@ question. The dashboard applies no rate limit of its own on top
 of the service's; that was a deliberate choice; the service's
 own limiter already authorizes, rate-limits and audits regardless
 of which channel calls it. Neither is a security gap.
+
+#### G33. A stuck payment-creation reservation is invisible to the merchant — CLOSED (Phase 7G.24)
+
+**Added and closed 2026-12-06 (Phase 7G.24).** The payment-side
+mirror of G31, found while auditing payment-lifecycle
+observability for this phase.
+
+**The defect.** `initiate_provider_payment` writes a
+`payment_attempts` row only once an outcome is known -- the third
+of its own three-phase commit. When a provider call's outcome is
+ambiguous (the sandbox's `unavailable_before_accept` scenario,
+among others `choose_provider_recovery` classifies the same way),
+the order's `create_payment` reservation is marked
+`requires_reconciliation` and no attempt is ever written. Before
+this phase, that order was indistinguishable on the dashboard --
+both the order-list page and the order's own page -- from one
+nobody had ever tried to pay: `OrderStatusView.derived_state` is a
+pure function of `attempts`, and there were none to read.
+
+**What did NOT need fixing.** Unlike G31's refund side before
+Phase 7G.23, the recovery path here was already correct:
+`payment_initiation._reserve`'s resumed branch calls
+`provider.reconcile_payment`, never `create_payment`, against a
+held reservation -- "retrying the same key [is] the recovery path
+for a provider that answered late, instead of requiring an
+operator for the common case," in the module's own words. This is
+in fact the precedent Phase 7G.23's refund-retry fix copied. So
+this phase changed nothing about recovery, only visibility.
+
+**The fix.** `OrderStatusView` and `OrderRow` each gained
+`pending_initiation_count`, a plain read of
+`payment_attempt_idempotency_records` (status =
+`requires_reconciliation`, no schema change). The order page
+states plainly that a payment attempt has not been confirmed and
+that retrying resolves it automatically; the order list shows the
+same count per row plus a page-level total, alongside the
+existing refund `pending_reconciliation_count` (Phase 7G.23) summed
+the same way -- so an operator sees backlog from the list rather
+than opening every order to find it. The two counts are reported
+separately, never merged: a payment and a refund the provider has
+not confirmed are different facts about different money.
+
+**Verified**, on real PostgreSQL: a full order → checkout →
+pay-press journey against the sandbox's `unavailable_before_accept`
+scenario leaves zero `payment_attempts` rows, and both the order
+page and the order list state the backlog rather than rendering
+the empty-order copy. See
+`PHASE_7G_24_IMPLEMENTATION_REPORT.md`.
+
+#### G34. A webhook quarantine/triage subsystem exists with no caller — REQUIRES PRODUCT-OWNER DECISION
+
+**Added 2026-12-06 (Phase 7G.24), found while auditing webhook
+reliability.** `app/services/webhook_triage.py`,
+`webhook_linked_triage.py`, `webhook_quarantine_worker_preflight.py`
+and the `webhook_quarantine_audit` table are each built and tested
+in isolation, but called by nothing outside their own tests -- no
+HTTP route, no dashboard page, no worker. The quarantine audit
+model's own docstring says so: "There is no quarantine writer...
+This model does not authorize one."
+
+**Risk.** A webhook event the triage policy would classify as
+unlinkable to any local payment or refund is accepted, verified,
+and then invisible: no route surfaces it, so a human only finds
+one by running these functions by hand or reading raw SQL.
+
+**Why this phase did not activate it.** The repository's own
+branch history names two further, not-yet-landed phases for
+exactly this surface -- a privilege preflight for whatever worker
+would process the quarantine, and a security gate for activating
+it at all. Wiring a route or a worker to this subsystem without
+that review is precisely the kind of unrestricted admin surface
+and parallel-reconciliation-implementation risk this project's
+operating principles warn against. This is a product-owner
+decision -- whether and how to activate a dormant subsystem that
+already has its own planned review gates -- not an engineering
+gap to close inline.
+
+**Remediation.** Decide whether to proceed with the
+already-scoped activation work (privilege preflight, then
+security gate, then a caller), or to leave the subsystem dormant.
+**Dependencies:** the two reviews named above. **Complexity: M**
+once a decision is made.
 
 #### G21. No clock-skew monitoring — NOT IMPLEMENTED
 
