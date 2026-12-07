@@ -54,6 +54,13 @@ These paths exist, have HTTP routes, and have tests.
 - Registration with Argon2 password hashing (`pwdlib`).
 - Email verification and verification resend, with durable
   single-use tokens.
+- Browser screens for sign-in, registration, email confirmation
+  and verification resend (`app/web/auth_pages.py`,
+  `app/api/auth_pages.py`), calling the same service and
+  rate-limiting logic as the JSON routes above. The verification
+  email carries a clickable link built from a configured origin
+  (`PUBLIC_APP_ORIGIN`), never from the request's `Host` header;
+  a manual-paste fallback remains when it is unset.
 - Login with per-account and per-source throttling.
 - Opaque session cookies; only a SHA-256 digest of a session
   token is stored.
@@ -609,6 +616,14 @@ BROWSER_ALLOWED_ORIGINS=http://localhost:3000
 SANDBOX_PAYMENT_ATTEMPTS_ENABLED=false
 MERCHANT_API_CREDENTIALS_ENABLED=false
 ```
+
+Optionally, set `PUBLIC_APP_ORIGIN` to the origin merchants reach
+this application at (for example `https://app.payflow.example` in
+a real deployment; `http://localhost:8000` locally) to turn the
+verification email's token into a clickable link. Leave it unset
+to keep sending the bare token only, exactly as before this
+setting existed. Outside development it must be HTTPS; a
+malformed value fails closed rather than guessing.
 
 Outside `development`, the release gate additionally requires
 `sslmode=verify-full`, distinct runtime and migration roles, a

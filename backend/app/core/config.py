@@ -17,6 +17,17 @@ class Settings(BaseSettings):
     smtp_username: str | None = None
     smtp_password: SecretStr | None = None
     smtp_from_email: str | None = None
+
+    # Phase 7G.27. The origin the verification email's link is
+    # built from -- never the request's Host header, which an
+    # attacker fully controls. Unset keeps the email exactly as it
+    # was before this phase: the bare token, no link. A malformed
+    # value, or a non-HTTPS value outside development, fails
+    # closed in `email_delivery.get_verification_sender` rather
+    # than guessing or falling back to a production-looking fake
+    # hostname.
+    public_app_origin: str | None = None
+
     sandbox_payment_attempts_enabled: bool = False
 
     # Merchant server-to-server credentials. Disabled by default;

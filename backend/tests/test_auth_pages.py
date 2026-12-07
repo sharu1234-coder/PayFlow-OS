@@ -11,6 +11,7 @@ that outcome, and that the one new piece of behaviour -- a
 same-origin-only ``next`` redirect -- is enforced.
 """
 
+import logging
 import secrets
 import uuid
 from datetime import datetime, timezone
@@ -495,6 +496,62 @@ def test_an_unknown_token_is_rejected(sandbox):
     assert response.status_code == 200
     assert "expired" in response.text.lower()
     assert "/resend-verification" in response.text
+
+
+def test_opening_the_verification_link_does_not_consume_the_token_or_sign_in(
+    sandbox,
+):
+    """RFC 9110 9.2.1: GET is safe. Opening the link -- even more
+    than once, as a mail client's own link scanner might -- must
+    leave the account unverified and the token usable. Only the
+    explicit POST the confirm button submits may change state.
+    """
+
+    client, connection, _ = sandbox
+    user_id, _, _, token = seed_pending_identity(connection)
+
+    first = client.get(f"/verify-email?token={token}")
+    second = client.get(f"/verify-email?token={token}")
+
+    assert first.status_code == second.status_code == 200
+    assert "set-cookie" not in first.headers
+    assert "set-cookie" not in second.headers
+
+    with session_for(connection) as db:
+        assert db.get(User, user_id).email_verified_at is None
+
+    # The token survived both GETs untouched.
+    confirm = client.post("/verify-email", data={"token": token})
+
+    assert confirm.status_code == 200
+    assert "Email confirmed" in confirm.text
+
+
+def test_the_verification_link_page_has_no_store_cache_and_no_referrer_headers(
+    sandbox,
+):
+    client, connection, _ = sandbox
+    _, _, _, token = seed_pending_identity(connection)
+
+    response = client.get(f"/verify-email?token={token}")
+
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+
+
+def test_opening_the_verification_link_logs_nothing_containing_the_token(
+    sandbox, caplog
+):
+    client, connection, _ = sandbox
+    _, _, _, token = seed_pending_identity(connection)
+
+    with caplog.at_level(logging.DEBUG):
+        response = client.get(f"/verify-email?token={token}")
+
+    assert response.status_code == 200
+
+    for record in caplog.records:
+        assert token not in record.getMessage()
 
 
 # ---------------------------------------------------------------

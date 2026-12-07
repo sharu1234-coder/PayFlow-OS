@@ -7,7 +7,14 @@ Build and publicly launch a secure, premium,
 AI-powered payment orchestration SaaS in India.
 
 ## Architecture
-- Frontend: Next.js and TypeScript
+- Frontend: server-rendered HTML from the FastAPI backend itself
+  (`backend/app/web/`) -- one design system serving both the
+  merchant dashboard and the browser authentication screens. No
+  separate single-page application exists, or is required, for
+  the product surface built so far. This superseded the
+  originally planned Next.js/TypeScript frontend named below;
+  see `README.md` and `docs/security/PHASE_7G_16_IMPLEMENTATION_REPORT.md`
+  / `PHASE_7G_26_IMPLEMENTATION_REPORT.md` for how and why.
 - Backend: FastAPI and Python
 - Database: PostgreSQL
 - Jobs: Durable background processing
