@@ -10,7 +10,11 @@ from app.api.payment_orders import router as payment_orders_router
 from app.api.payment_attempts_sandbox import router as sandbox_attempts_router
 from app.api.payments import router as payments_router
 from app.api.checkout import router as checkout_router
-from app.api.dashboard import router as dashboard_router
+from app.api.dashboard import (
+    DashboardAuthenticationRequired,
+    dashboard_authentication_redirect,
+    router as dashboard_router,
+)
 from app.api.merchant_api import router as merchant_api_router
 from app.api.merchant_credentials import (
     router as merchant_credentials_router,
@@ -73,6 +77,16 @@ def create_app() -> FastAPI:
         # Tests assert the absence.
         api.include_router(checkout_router)
         api.include_router(dashboard_router)
+
+        # Phase 7G.28. `require_dashboard_user` raises this
+        # instead of a bare 401 when a dashboard page has no
+        # session, so a visitor is sent to sign in and back
+        # rather than shown a JSON error body. Registered only
+        # alongside the router that can ever raise it.
+        api.add_exception_handler(
+            DashboardAuthenticationRequired,
+            dashboard_authentication_redirect,
+        )
 
     # Merchant API-key management and the server-to-server API.
     #

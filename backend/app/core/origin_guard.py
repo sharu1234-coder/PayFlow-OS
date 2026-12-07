@@ -76,6 +76,35 @@ def source_origin(
         return None
 
 
+def safe_redirect_path(value: str, *, default: str = "/dashboard") -> str:
+    """Refuse anything that is not a same-origin absolute path.
+
+    Guards every redirect destination this project carries through
+    an untrusted hop -- a login form's ``next`` field, the path an
+    unauthenticated dashboard visit is sent back to after signing
+    in -- against the one shape that can turn it into a convincing
+    phishing redirect: ``//evil.example`` is scheme-relative, and
+    anything with a ``:`` before the first ``/`` can be a different
+    scheme entirely.
+
+    Phase 7G.28. Previously ``app.api.auth_pages``'s own
+    ``_safe_next``, moved here so ``app.api.dashboard`` can apply
+    the identical check to the path it redirects an unauthenticated
+    visitor *from*, not only the one ``/login`` redirects a
+    successful sign-in *to*.
+    """
+
+    if (
+        not value
+        or not value.startswith("/")
+        or value.startswith("//")
+        or ":" in value.split("/", 1)[0]
+    ):
+        return default
+
+    return value
+
+
 def trusted_origins(value: str) -> frozenset[str]:
     origins = set()
 

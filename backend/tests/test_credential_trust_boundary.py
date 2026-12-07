@@ -993,10 +993,20 @@ def test_every_credential_route_requires_a_session_and_csrf():
 
         code = code_without_prose(path)
 
-        # The session. Both modules reach it through
-        # `require_user`, which refuses outside development and
-        # refuses without a valid session cookie.
-        assert "require_user" in code, name
+        # The session. `merchant_credentials.py` reaches it
+        # through `require_user`, which refuses outside
+        # development and refuses without a valid session cookie.
+        # `dashboard.py` reaches it through `require_dashboard_user`
+        # (Phase 7G.28), a sibling that performs the identical
+        # check and differs only in what it does when there is no
+        # session -- a redirect to sign in, not a bare 401, because
+        # this module's caller is a browser rather than an API
+        # client. Either name proves the same property; a route
+        # reaching neither still fails here.
+        assert (
+            "require_user" in code
+            or "require_dashboard_user" in code
+        ), name
 
         # The CSRF check. The JSON module uses the header
         # dependency; the HTML module verifies a hidden field

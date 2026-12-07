@@ -60,6 +60,7 @@ from app.core import metrics
 from app.core.config import get_settings
 from app.core.cookie_policy import set_auth_session_cookie
 from app.core.observability import log_event
+from app.core.origin_guard import safe_redirect_path
 from app.services.email_delivery import (
     VerificationEmailSender,
     get_verification_sender,
@@ -157,27 +158,6 @@ async def read_form(request: Request) -> dict[str, str]:
         fields.setdefault(name, value.strip())
 
     return fields
-
-
-def _safe_next(value: str) -> str:
-    """Refuse anything that is not a same-origin absolute path.
-
-    Guards the one piece of the login form an attacker could
-    otherwise use to build a convincing phishing redirect:
-    ``//evil.example`` is scheme-relative, and anything with a
-    ``:`` before the first ``/`` can be a different scheme
-    entirely.
-    """
-
-    if (
-        not value
-        or not value.startswith("/")
-        or value.startswith("//")
-        or ":" in value.split("/", 1)[0]
-    ):
-        return "/dashboard"
-
-    return value
 
 
 def _client_host(request: Request) -> str | None:
@@ -390,7 +370,9 @@ def login_form(
 ) -> Response:
     _require_enabled()
 
-    return _html(pages.login_page(next_path=_safe_next(next_path)))
+    return _html(
+        pages.login_page(next_path=safe_redirect_path(next_path))
+    )
 
 
 @router.post("/login", response_class=HTMLResponse)
@@ -403,7 +385,7 @@ def login_submit(
 
     email = form.get("email", "")
     password = form.get("password", "")
-    next_path = _safe_next(form.get("next", "/dashboard"))
+    next_path = safe_redirect_path(form.get("next", "/dashboard"))
 
     def invalid_page():
         return pages.login_page(

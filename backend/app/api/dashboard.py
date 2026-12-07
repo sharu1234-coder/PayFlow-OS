@@ -68,7 +68,7 @@ from __future__ import annotations
 import re
 import secrets
 import uuid
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlencode
 
 from fastapi import (
     APIRouter,
@@ -86,10 +86,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_db
-from app.api.organizations import require_user
 from app.credentials.api_key_policy import API_GRANTABLE_SCOPES
 from app.core import metrics
 from app.core.config import get_settings
+from app.core.origin_guard import safe_redirect_path
 from app.models import User
 from app.models.identity import MerchantProfile, Organization
 from app.models.payments import PaymentOrder
@@ -178,6 +178,7 @@ from app.services.session_csrf import (
     csrf_token_for_session,
     valid_csrf_token,
 )
+from app.services.session_identity import get_authenticated_user
 from app.services.surface_throttle import (
     RequestRateLimited,
     RequestThrottleUnavailable,
@@ -278,6 +279,82 @@ def _redirect(path: str) -> RedirectResponse:
     apply_security_headers(response)
 
     return response
+
+
+class DashboardAuthenticationRequired(Exception):
+    """No session. Caught by `dashboard_authentication_redirect`,
+    which `app.main` registers as its handler.
+
+    Phase 7G.28. Every route below depended on
+    `app.api.organizations.require_user`, which is also every
+    JSON route under `/api/v1/...`'s dependency and must keep
+    answering a missing session with a bare 401: an API caller has
+    no browser to send anywhere. A FastAPI dependency can only
+    signal failure by raising, and an `HTTPException` only ever
+    renders as a JSON error body, so there is no way to make these
+    *particular* routes redirect instead without either changing
+    what every JSON route sends its own callers, or giving this
+    router its own exception and its own handler. This is that
+    exception.
+    """
+
+    def __init__(self, next_path: str) -> None:
+        super().__init__("Authentication required")
+        self.next_path = next_path
+
+
+def _current_path(request: Request) -> str:
+    path = request.url.path
+
+    return f"{path}?{request.url.query}" if request.url.query else path
+
+
+def require_dashboard_user(
+    request: Request,
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> User:
+    """`require_user`, for a browser rather than an API client.
+
+    The same check, in the same order, against the same cookie --
+    see `app.api.organizations.require_user`, which this
+    deliberately does not import and call, so that a change to one
+    is never mistaken for a change to the other. The only
+    difference is what happens when there is no session: that
+    function raises a 401 an API client can parse, and this one
+    raises `DashboardAuthenticationRequired` naming the page the
+    visitor was trying to reach, so they land back on it once they
+    have signed in.
+    """
+
+    if get_settings().app_env != "development":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Organization API is not enabled",
+        )
+
+    user = get_authenticated_user(db, session_token)
+
+    if user is None:
+        raise DashboardAuthenticationRequired(
+            safe_redirect_path(_current_path(request))
+        )
+
+    return user
+
+
+def dashboard_authentication_redirect(
+    request: Request,
+    exc: DashboardAuthenticationRequired,
+) -> Response:
+    """The handler `app.main` registers for the exception above."""
+
+    return _redirect(
+        "/login?" + urlencode({"next": exc.next_path})
+    )
 
 
 def _base(organization_id: uuid.UUID) -> str:
@@ -459,7 +536,7 @@ def _organization(
 @router.get("", response_class=HTMLResponse)
 @router.get("/", response_class=HTMLResponse)
 def dashboard_root(
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
 ) -> Response:
     """Go straight to work, or ask which account.
@@ -511,7 +588,7 @@ def dashboard_root(
 def payments_view(
     organization_id: uuid.UUID,
     status_filter: str = Query(default="", alias="status"),
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
     session_token: str | None = Cookie(
         default=None,
@@ -631,7 +708,7 @@ def payments_view(
 def create_order_view(
     organization_id: uuid.UUID,
     form: dict = Depends(read_form),
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
     session_token: str | None = Cookie(
         default=None,
@@ -1054,7 +1131,7 @@ def _order_response(
 def order_view(
     organization_id: uuid.UUID,
     order_id: uuid.UUID,
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
     session_token: str | None = Cookie(
         default=None,
@@ -1131,7 +1208,7 @@ def create_checkout_view(
     order_id: uuid.UUID,
     request: Request,
     form: dict = Depends(read_form),
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
     session_token: str | None = Cookie(
         default=None,
@@ -1423,7 +1500,7 @@ def create_refund_view(
     order_id: uuid.UUID,
     attempt_id: uuid.UUID,
     form: dict = Depends(read_form),
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
     session_token: str | None = Cookie(
         default=None,
@@ -1646,7 +1723,7 @@ def synchronize_refund_view(
     order_id: uuid.UUID,
     refund_id: uuid.UUID,
     form: dict = Depends(read_form),
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
     session_token: str | None = Cookie(
         default=None,
@@ -1793,7 +1870,7 @@ def synchronize_refund_view(
 )
 def refunds_view(
     organization_id: uuid.UUID,
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
 ) -> Response:
     """Every refund in this account, newest first."""
@@ -1862,7 +1939,7 @@ def refunds_view(
 )
 def checkouts_view(
     organization_id: uuid.UUID,
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
 ) -> Response:
     _require_enabled()
@@ -1944,7 +2021,7 @@ def _credentials_enabled() -> bool:
 )
 def api_keys_view(
     organization_id: uuid.UUID,
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
     session_token: str | None = Cookie(
         default=None,
@@ -2193,7 +2270,7 @@ def _key_mutation(
 def create_key_view(
     organization_id: uuid.UUID,
     form: dict = Depends(read_form),
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
     session_token: str | None = Cookie(
         default=None,
@@ -2223,7 +2300,7 @@ def rotate_key_view(
     organization_id: uuid.UUID,
     credential_id: uuid.UUID,
     form: dict = Depends(read_form),
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
     session_token: str | None = Cookie(
         default=None,
@@ -2253,7 +2330,7 @@ def revoke_key_view(
     organization_id: uuid.UUID,
     credential_id: uuid.UUID,
     form: dict = Depends(read_form),
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
     session_token: str | None = Cookie(
         default=None,
@@ -2332,7 +2409,7 @@ def revoke_key_view(
 )
 def webhooks_view(
     organization_id: uuid.UUID,
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
 ) -> Response:
     """Endpoints and verified deliveries, read-only.
@@ -2427,7 +2504,7 @@ def webhooks_view(
 )
 def activity_view(
     organization_id: uuid.UUID,
-    user: User = Depends(require_user),
+    user: User = Depends(require_dashboard_user),
     db: Session = Depends(get_db),
 ) -> Response:
     """The audit trail, including key issuance and revocation."""
