@@ -731,6 +731,7 @@ tbody tr:hover { background: var(--paper-sunk); }
 .field__hint { font-size: 0.8125rem; color: var(--ink-soft); }
 
 input[type="text"], input[type="url"], input[type="number"],
+input[type="email"], input[type="password"],
 select {
   font: inherit;
   padding: calc(var(--step) * 1.25) calc(var(--step) * 1.5);

@@ -1170,7 +1170,7 @@ def test_the_web_package_renders_and_decides_nothing():
 def test_the_security_headers_are_applied_by_every_rendering_route():
     """Per route, so one that forgets has none -- and is visible."""
 
-    for module in ("checkout.py", "dashboard.py"):
+    for module in ("checkout.py", "dashboard.py", "auth_pages.py"):
         code = code_without_prose(API / module)
 
         assert "apply_security_headers" in code, module

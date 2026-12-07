@@ -1103,6 +1103,9 @@ def test_the_application_mounts_exactly_the_approved_routers():
         "health_router",
         "payment_orders_router",
         "auth_router",
+        # Phase 7G.26. The HTML screens in front of auth_router's
+        # own four JSON routes.
+        "auth_pages_router",
         "session_router",
         "organizations_router",
         "membership_management_router",

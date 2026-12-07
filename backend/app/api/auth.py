@@ -1,5 +1,4 @@
 import logging
-import secrets
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -37,21 +36,13 @@ from app.api.dependencies import get_db
 from app.core import metrics
 from app.core.config import get_settings
 from app.core.observability import log_event
-from app.core.security import hash_password
-from app.services.email_verification import (
-    consume_email_verification,
-    issue_email_verification,
-)
+from app.services.email_verification import consume_email_verification
 from app.services.email_delivery import (
     VerificationEmailSender,
     get_verification_sender,
 )
-from app.models import (
-    AuditEvent,
-    MerchantProfile,
-    Organization,
-    OrganizationMembership,
-    User,
+from app.services.merchant_registration import (
+    register_merchant_account,
 )
 
 
@@ -165,63 +156,15 @@ def register_merchant(
         unavailable_detail="Registration is temporarily unavailable",
     )
 
-    normalized_email = str(payload.email).lower()
-
-    user = User(
-        email=normalized_email,
-        password_hash=hash_password(payload.password),
-        display_name=payload.display_name,
-    )
-
-    organization = Organization(
-        name=payload.business_name,
-        slug=f"org-{secrets.token_hex(12)}",
-    )
-
-    verification_token: str | None = None
-
     try:
-        # All records must either be committed together or
-        # rolled back together.
-        with db.begin():
-            db.add(user)
-            db.flush()
-
-            db.add(organization)
-            db.flush()
-
-            db.add(
-                OrganizationMembership(
-                    organization_id=organization.id,
-                    user_id=user.id,
-                    role="owner",
-                    status="invited",
-                )
-            )
-
-            db.add(
-                MerchantProfile(
-                    organization_id=organization.id,
-                    business_name=payload.business_name,
-                    onboarding_status="draft",
-                )
-            )
-
-            db.add(
-                AuditEvent(
-                    organization_id=organization.id,
-                    actor_user_id=user.id,
-                    action="identity.organization_registered",
-                    subject_type="organization",
-                    subject_id=str(organization.id),
-                    payload={"email_verification": "pending"},
-                )
-            )
-
-            if sender is not None:
-                verification_token = issue_email_verification(
-                    db, user.id
-                )
+        result = register_merchant_account(
+            db,
+            email=str(payload.email),
+            password=payload.password,
+            display_name=payload.display_name,
+            business_name=payload.business_name,
+            issue_verification=sender is not None,
+        )
 
     except IntegrityError:
         raise HTTPException(
@@ -235,11 +178,11 @@ def register_merchant(
     # External email delivery happens only after database commit.
     # A delivery failure does not turn a committed registration
     # into a misleading HTTP 500 response.
-    if sender is not None and verification_token is not None:
+    if sender is not None and result.verification_token is not None:
         try:
             sender.send_verification(
-                normalized_email,
-                verification_token,
+                result.email,
+                result.verification_token,
             )
         except Exception as exc:
             # Do not log the verification token or SMTP credentials.
@@ -252,9 +195,9 @@ def register_merchant(
             delivery_status = "sent"
 
     return RegistrationResponse(
-        user_id=user.id,
-        organization_id=organization.id,
-        email=normalized_email,
+        user_id=result.user_id,
+        organization_id=result.organization_id,
+        email=result.email,
         status="pending_email_verification",
         email_verified=False,
         verification_delivery=delivery_status,

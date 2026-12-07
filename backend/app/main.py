@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from app.api.auth import router as auth_router
+from app.api.auth_pages import router as auth_pages_router
 from app.api.session import router as session_router
 from app.api.organizations import router as organizations_router
 from app.api.membership_management import router as membership_management_router
@@ -31,6 +32,12 @@ def create_app() -> FastAPI:
     api.include_router(health_router)
     api.include_router(payment_orders_router)
     api.include_router(auth_router)
+
+    # Phase 7G.26. The HTML screens in front of the four routes
+    # just above: no screen existed for any of them, gated the
+    # same way, independently, because that is how auth_router's
+    # own routes already decided it.
+    api.include_router(auth_pages_router)
     api.include_router(session_router)
     api.include_router(organizations_router)
     api.include_router(membership_management_router)
