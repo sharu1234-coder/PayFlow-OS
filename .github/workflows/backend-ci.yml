@@ -162,6 +162,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql-18
 
+      # Created before any step that can fail, so a startup
+      # failure still has somewhere to leave diagnostics, and the
+      # later upload step is never handed a missing path.
+      - name: Create the artifact directory
+        run: mkdir -p ci-artifacts
+
       # A cluster this job created, in this job's own temporary
       # directory, on a port that is not the protected one. It is
       # destroyed with the runner.
@@ -190,8 +196,46 @@ jobs:
             echo "listen_addresses = '127.0.0.1'"
           } >> "${RUNNER_TEMP}/pgdata/postgresql.conf"
 
+          PG_START_STATUS=0
           pg_ctl -D "${RUNNER_TEMP}/pgdata" \
-            -l "${RUNNER_TEMP}/postgres.log" -w start
+            -l "${RUNNER_TEMP}/postgres.log" -w start || PG_START_STATUS=$?
+
+          if [ "${PG_START_STATUS}" -ne 0 ]; then
+            mkdir -p ci-artifacts
+            cp "${RUNNER_TEMP}/postgres.log" \
+              ci-artifacts/postgres-startup-failure.log 2>/dev/null || true
+
+            echo "::group::PostgreSQL failed to start (pg_ctl exit ${PG_START_STATUS})"
+
+            echo "--- ${RUNNER_TEMP}/postgres.log ---"
+            if [ -s "${RUNNER_TEMP}/postgres.log" ]; then
+              cat "${RUNNER_TEMP}/postgres.log"
+            else
+              echo "(postgres.log is empty or missing)"
+            fi
+
+            echo "--- effective startup-relevant settings ---"
+            for setting in port listen_addresses unix_socket_directories; do
+              printf '%s = ' "${setting}"
+              postgres -D "${RUNNER_TEMP}/pgdata" -C "${setting}" 2>&1 \
+                || echo "(unavailable)"
+            done
+
+            echo "--- ${RUNNER_TEMP}/pgdata/postmaster.pid ---"
+            if [ -f "${RUNNER_TEMP}/pgdata/postmaster.pid" ]; then
+              cat "${RUNNER_TEMP}/pgdata/postmaster.pid"
+            else
+              echo "(no postmaster.pid -- server process is not running)"
+            fi
+
+            echo "--- is port ${PAYFLOW_CI_PGPORT} already bound? ---"
+            sudo ss -ltnp 2>&1 | grep -E ":${PAYFLOW_CI_PGPORT}\b" \
+              || echo "(nothing is listening on ${PAYFLOW_CI_PGPORT})"
+
+            echo "::endgroup::"
+          fi
+
+          exit "${PG_START_STATUS}"
 
       # Creates the four operator-managed roles the privilege
       # migrations require, with the reviewed attributes and
