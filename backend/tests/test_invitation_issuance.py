@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import func, select
@@ -24,6 +24,10 @@ from app.services.invitation_issuance import (
 from app.services.organization_rbac import (
     OrganizationUnavailable,
     PermissionDenied,
+)
+from tests._privileged_fixtures import (
+    expired_invitation,
+    organization_with_inactive_owner,
 )
 
 
@@ -326,15 +330,34 @@ def test_unverified_actor_cannot_issue_invitations(sandbox):
         issue(sandbox)
 
 
-def test_inactive_actor_cannot_issue_invitations(sandbox):
-    change_user(
-        sandbox,
-        sandbox["owner_id"],
-        active=False,
-    )
-
-    with pytest.raises(PermissionDenied):
-        issue(sandbox)
+def test_inactive_actor_cannot_issue_invitations():
+    # CAUSE B (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds no privilege at all on users.is_active, so change_user()
+    # (an ordinary runtime-session UPDATE) can never produce this
+    # state. The inactive actor and its owning membership are both
+    # self-contained, in their own dedicated organization, through
+    # the privileged fixture -- not the sandbox fixture's own
+    # organization. Inserting a membership that references an
+    # inactive-fixture user through the sandbox's shared, never-
+    # committed connection would take PostgreSQL's automatic
+    # foreign-key-protective lock on that user row and hold it for
+    # the rest of the test, which would then block the fixture's own
+    # cleanup, on a different connection, the moment this ``with``
+    # block exits; a dedicated organization and a fresh, separately-
+    # committing session sidestep that entirely.
+    with organization_with_inactive_owner() as actor:
+        with pytest.raises(PermissionDenied):
+            with Session(engine) as db:
+                with db.begin():
+                    issue_organization_invitation(
+                        db,
+                        organization_id=actor["organization_id"],
+                        invited_by_user_id=actor["user_id"],
+                        email=(
+                            f"new-{uuid.uuid4().hex}@example.com"
+                        ),
+                        role="viewer",
+                    )
 
 
 def test_cross_merchant_invitation_is_denied(sandbox):
@@ -390,45 +413,49 @@ def test_duplicate_pending_invitation_is_rejected(sandbox):
 
 
 def test_expired_pending_invitation_can_be_reissued(sandbox):
+    # CAUSE D (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds no privilege at all on organization_invitations.created_at
+    # (migration d4f7b1e9c250), so backdating an existing invitation
+    # through this file's runtime session -- as this test previously
+    # did -- can never succeed; expiry_after_creation also requires
+    # expires_at > created_at, so no value the runtime role may write
+    # can make a freshly issued row already expired either way. The
+    # already-expired invitation is instead created self-contained,
+    # in its own dedicated organization, through the privileged
+    # fixture -- then reissued through the application's real,
+    # committing payflow_runtime path (not this file's uncommitted
+    # sandbox transaction, which would hold a lock the fixture's own
+    # migrator-connection cleanup would otherwise block on).
     email = f"expired-{uuid.uuid4().hex}@example.com"
 
-    first = issue(sandbox, email=email)
+    with expired_invitation(email=email) as first:
+        with Session(engine) as db:
+            with db.begin():
+                second = issue_organization_invitation(
+                    db,
+                    organization_id=first["organization_id"],
+                    invited_by_user_id=first["invited_by_user_id"],
+                    email=email,
+                    role="viewer",
+                )
 
-    # Preserve the database check constraint:
-    # expires_at must remain after created_at.
-    with new_session(sandbox["connection"]) as db:
-        with db.begin():
+        assert second.invitation_id != first["invitation_id"]
+        assert second.raw_token != first["raw_token"]
+
+        with new_session(sandbox["connection"]) as db:
             old = db.get(
                 OrganizationInvitation,
-                first.invitation_id,
+                first["invitation_id"],
             )
 
-            old.created_at = (
-                datetime.now(timezone.utc) - timedelta(days=10)
-            )
-            old.expires_at = (
-                datetime.now(timezone.utc) - timedelta(days=1)
+            new = db.get(
+                OrganizationInvitation,
+                second.invitation_id,
             )
 
-    second = issue(sandbox, email=email)
-
-    assert second.invitation_id != first.invitation_id
-    assert second.raw_token != first.raw_token
-
-    with new_session(sandbox["connection"]) as db:
-        old = db.get(
-            OrganizationInvitation,
-            first.invitation_id,
-        )
-
-        new = db.get(
-            OrganizationInvitation,
-            second.invitation_id,
-        )
-
-        assert old.revoked_at is not None
-        assert new.revoked_at is None
-        assert new.accepted_at is None
+            assert old.revoked_at is not None
+            assert new.revoked_at is None
+            assert new.accepted_at is None
 
     assert audit_count(sandbox) == 2
 

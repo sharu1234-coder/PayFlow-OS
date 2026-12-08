@@ -22,6 +22,7 @@ from app.services.invitation_issuance import (
     ExistingOrganizationMember,
     issue_organization_invitation,
 )
+from tests._privileged_fixtures import expired_invitation, inactive_user
 
 
 def new_session(connection):
@@ -34,104 +35,104 @@ def new_session(connection):
 
 @pytest.fixture
 def sandbox():
-    with engine.connect() as connection:
-        outer = connection.begin()
+    # CAUSE B (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds neither INSERT nor UPDATE on users.is_active, so the
+    # inactive user below cannot be the one row in this fixture
+    # that the application's own session creates. It is the one
+    # row created and cleaned up through the dedicated,
+    # self-contained payflow_migrator-backed helper instead --
+    # referenced by nothing else in this fixture, so nothing about
+    # the rest of it changes.
+    with inactive_user(
+        display_name="Inactive Recipient"
+    ) as inactive:
+        with engine.connect() as connection:
+            outer = connection.begin()
 
-        try:
-            with new_session(connection) as db:
-                with db.begin():
-                    prefix = uuid.uuid4().hex
+            try:
+                with new_session(connection) as db:
+                    with db.begin():
+                        prefix = uuid.uuid4().hex
 
-                    owner = User(
-                        email=f"owner-{prefix}@example.com",
-                        password_hash="test-only-hash",
-                        display_name="Invitation Owner",
-                        email_verified_at=datetime.now(
-                            timezone.utc
-                        ),
-                    )
-
-                    recipient = User(
-                        email=f"recipient-{prefix}@example.com",
-                        password_hash="test-only-hash",
-                        display_name="Invitation Recipient",
-                        email_verified_at=datetime.now(
-                            timezone.utc
-                        ),
-                    )
-
-                    wrong_user = User(
-                        email=f"different-{prefix}@example.com",
-                        password_hash="test-only-hash",
-                        display_name="Different User",
-                        email_verified_at=datetime.now(
-                            timezone.utc
-                        ),
-                    )
-
-                    unverified = User(
-                        email=f"unverified-{prefix}@example.com",
-                        password_hash="test-only-hash",
-                        display_name="Unverified Recipient",
-                    )
-
-                    inactive = User(
-                        email=f"inactive-{prefix}@example.com",
-                        password_hash="test-only-hash",
-                        display_name="Inactive Recipient",
-                        is_active=False,
-                        email_verified_at=datetime.now(
-                            timezone.utc
-                        ),
-                    )
-
-                    db.add_all([
-                        owner,
-                        recipient,
-                        wrong_user,
-                        unverified,
-                        inactive,
-                    ])
-                    db.flush()
-
-                    organization = Organization(
-                        name="Invitation Acceptance Test",
-                        slug=(
-                            "acceptance-"
-                            + uuid.uuid4().hex[:16]
-                        ),
-                    )
-
-                    db.add(organization)
-                    db.flush()
-
-                    db.add(
-                        OrganizationMembership(
-                            organization_id=organization.id,
-                            user_id=owner.id,
-                            role="owner",
-                            status="active",
+                        owner = User(
+                            email=f"owner-{prefix}@example.com",
+                            password_hash="test-only-hash",
+                            display_name="Invitation Owner",
+                            email_verified_at=datetime.now(
+                                timezone.utc
+                            ),
                         )
-                    )
 
-                    values = {
-                        "connection": connection,
-                        "organization_id": organization.id,
-                        "owner_id": owner.id,
-                        "recipient_id": recipient.id,
-                        "recipient_email": recipient.email,
-                        "wrong_user_id": wrong_user.id,
-                        "unverified_id": unverified.id,
-                        "unverified_email": unverified.email,
-                        "inactive_id": inactive.id,
-                        "inactive_email": inactive.email,
-                    }
+                        recipient = User(
+                            email=f"recipient-{prefix}@example.com",
+                            password_hash="test-only-hash",
+                            display_name="Invitation Recipient",
+                            email_verified_at=datetime.now(
+                                timezone.utc
+                            ),
+                        )
 
-            yield values
+                        wrong_user = User(
+                            email=f"different-{prefix}@example.com",
+                            password_hash="test-only-hash",
+                            display_name="Different User",
+                            email_verified_at=datetime.now(
+                                timezone.utc
+                            ),
+                        )
 
-        finally:
-            if outer.is_active:
-                outer.rollback()
+                        unverified = User(
+                            email=f"unverified-{prefix}@example.com",
+                            password_hash="test-only-hash",
+                            display_name="Unverified Recipient",
+                        )
+
+                        db.add_all([
+                            owner,
+                            recipient,
+                            wrong_user,
+                            unverified,
+                        ])
+                        db.flush()
+
+                        organization = Organization(
+                            name="Invitation Acceptance Test",
+                            slug=(
+                                "acceptance-"
+                                + uuid.uuid4().hex[:16]
+                            ),
+                        )
+
+                        db.add(organization)
+                        db.flush()
+
+                        db.add(
+                            OrganizationMembership(
+                                organization_id=organization.id,
+                                user_id=owner.id,
+                                role="owner",
+                                status="active",
+                            )
+                        )
+
+                        values = {
+                            "connection": connection,
+                            "organization_id": organization.id,
+                            "owner_id": owner.id,
+                            "recipient_id": recipient.id,
+                            "recipient_email": recipient.email,
+                            "wrong_user_id": wrong_user.id,
+                            "unverified_id": unverified.id,
+                            "unverified_email": unverified.email,
+                            "inactive_id": inactive["user_id"],
+                            "inactive_email": inactive["email"],
+                        }
+
+                yield values
+
+            finally:
+                if outer.is_active:
+                    outer.rollback()
 
 
 def issue(s, *, email=None, role="viewer"):
@@ -680,43 +681,26 @@ def test_preview_of_an_unknown_token_is_none(preview_sandbox):
 
 
 def test_preview_of_an_expired_invitation(preview_sandbox):
-    """Not yet provable against the reviewed privilege model.
+    # CAUSE D (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds INSERT but not UPDATE on
+    # organization_invitations.expires_at, and no privilege at all
+    # on created_at (server-default only) -- and the
+    # expiry_after_creation CHECK constraint ties the two together,
+    # so no combination of INSERT values could produce an
+    # already-expired row, and backdating an existing one (as this
+    # test previously attempted) can't either. The privileged
+    # fixture creates one directly, self-contained in its own
+    # dedicated organization -- preview_invitation() itself is
+    # still exercised for real, through this fixture's own
+    # connection, exactly as every other test here does.
+    email = f"expired-preview-{uuid.uuid4().hex}@example.com"
 
-    payflow_runtime holds INSERT but not UPDATE on
-    organization_invitations.expires_at, and no privilege at all
-    on created_at (server-default only) -- and the
-    expiry_after_creation CHECK constraint ties the two together,
-    so no combination of INSERT values can produce a row that is
-    already expired at creation. Backdating an existing row needs
-    the migrator identity, which this file's single-uncommitted-
-    transaction-per-test fixture cannot hand a second connection:
-    an uncommitted row is invisible outside the connection that
-    holds it. This is ci/known_failures.txt's CAUSE D, the same
-    structural gap as test_email_verification.py's own expired-
-    token test; it is recorded there rather than forced here.
-    """
+    with expired_invitation(email=email) as expired:
+        with new_session(preview_sandbox["connection"]) as db:
+            result = preview_invitation(db, expired["raw_token"])
 
-    issued = issue(preview_sandbox)
-
-    with new_session(preview_sandbox["connection"]) as db:
-        with db.begin():
-            record = db.get(
-                OrganizationInvitation,
-                issued.invitation_id,
-            )
-
-            record.created_at = (
-                datetime.now(timezone.utc)
-                - timedelta(days=10)
-            )
-            record.expires_at = (
-                datetime.now(timezone.utc)
-                - timedelta(days=1)
-            )
-
-    assert preview(
-        preview_sandbox, issued.raw_token
-    ).status == "expired"
+        assert result is not None
+        assert result.status == "expired"
 
 
 def test_preview_of_a_revoked_invitation(preview_sandbox):

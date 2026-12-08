@@ -15,6 +15,7 @@ from app.core.security import (
 )
 from app.main import app
 from app.models import User, UserSession
+from tests._privileged_fixtures import inactive_user
 
 
 TEST_PASSWORD = "Local-Login-Test-Password-2026!"
@@ -45,7 +46,15 @@ def sandbox():
                 outer.rollback()
 
 
-def create_user(connection, verified=True, active=True):
+def create_user(connection, verified=True):
+    # CAUSE B (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds no privilege at all on users.is_active, and PostgreSQL
+    # requires INSERT privilege on every column explicitly set in
+    # the statement -- even one set to its own column default. Every
+    # test here wants an ordinarily-active user, so this helper
+    # simply never sets the column and lets the server default
+    # (true) apply; the one test that genuinely needs an inactive
+    # user uses the dedicated privileged fixture instead.
     email = f"login-{uuid.uuid4().hex}@example.com"
 
     with Session(
@@ -58,7 +67,6 @@ def create_user(connection, verified=True, active=True):
                 email=email,
                 password_hash=hash_password(TEST_PASSWORD),
                 display_name="Login Test Merchant",
-                is_active=active,
             )
 
             if verified:
@@ -161,12 +169,14 @@ def test_unverified_user_cannot_login(sandbox):
 
 
 def test_inactive_user_cannot_login(sandbox):
-    client, connection = sandbox
-    _, email = create_user(connection, active=False)
+    client, _ = sandbox
 
-    response = login(client, email)
+    with inactive_user(
+        password_hash=hash_password(TEST_PASSWORD),
+    ) as inactive:
+        response = login(client, inactive["email"])
 
-    assert response.status_code == 401
+        assert response.status_code == 401
 
 
 def test_each_successful_login_gets_a_new_session(sandbox):

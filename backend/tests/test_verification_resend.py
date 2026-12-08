@@ -9,13 +9,14 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_db
 from app.core.database import engine
-from app.core.security import (
-    generate_secure_token,
-    hash_secure_token,
-)
+from app.core.security import hash_secure_token
 from app.main import app
 from app.models import AuthToken, User
 from app.services.email_delivery import get_verification_sender
+from tests._privileged_fixtures import (
+    clear_source_throttle_since,
+    delete_real_user,
+)
 
 
 class FakeSender:
@@ -179,37 +180,151 @@ def test_immediate_resend_is_rate_limited(sandbox):
     assert token_count(connection, user_id) == 1
 
 
-def test_daily_token_limit(sandbox):
-    client, connection, sender = sandbox
-    user_id, email = make_user(connection)
+def test_daily_token_limit(sandbox, monkeypatch):
+    # CAUSE D (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds no privilege at all on auth_tokens.created_at, so this
+    # test cannot seed five already-"recent" rows by writing that
+    # column directly, as it previously did. The five prior
+    # issuances are instead real, through the endpoint itself, each
+    # just past the per-call cooldown -- moving the clock the
+    # service reads for its own rate-limit checks (Approach C: no
+    # row is backdated, no new production clock abstraction, and
+    # ``app.services.verification_resend`` already binds its own
+    # ``datetime`` name, so the test patches that name, not any
+    # production code).
+    #
+    # Phase 7G.31.1 (F2): this monkeypatch moves only the clock
+    # ``app.services.verification_resend`` reads for the
+    # *per-account* cooldown/daily-cap logic under test here --
+    # never ``app/services/surface_throttle.py``'s own, which
+    # ``enforce_resend_verification_source_limit`` reads from the
+    # real wall clock. ``app/api/auth.py``'s route never threads a
+    # ``now`` into that call, so there is no production hook this
+    # test could use to move it instead. Six real calls land within
+    # real milliseconds of each other regardless of how far apart
+    # the test's own narrative places them, so they trip the
+    # unrelated per-source ceiling (``resend_verification_source``,
+    # five per 600 real seconds) by themselves -- confirmed by
+    # reproducing this test alone, with no other test in the file
+    # run before or after it, and in both orders against
+    # test_resend_source_limit_blocks_spreading_across_targets,
+    # which neither affects nor is affected by it either way. Not
+    # cross-test pollution: a same-test side effect from a rate
+    # limiter this test does not intend to exercise at all.
+    #
+    # The fix needs this test's own user and every one of its six
+    # calls to go through one real, separately-committing session
+    # rather than this file's normal, rollback-safe ``sandbox``
+    # fixture (unlike the single-call swap
+    # test_verify_email_api.py::test_expired_token_is_rejected
+    # uses): the per-source throttle's own row is only ever visible
+    # to a second, independent connection -- including the
+    # privileged one ``clear_source_throttle_since`` needs to clean
+    # it up at all -- once it is genuinely committed, not merely
+    # released to a savepoint still inside this sandbox's own,
+    # always-rolled-back outer transaction. Confirmed directly: the
+    # original attempt, calling ``clear_source_throttle_since``
+    # against the plain ``sandbox`` override, found nothing to
+    # delete and the test still failed. A real session for the
+    # whole test makes the five AuthToken rows real too, so cleanup
+    # afterward is this module's own ``delete_real_user``, not the
+    # sandbox's usual rollback.
+    client, _, sender = sandbox
 
-    now = datetime.now(timezone.utc)
+    def commit_per_request_db():
+        # Not pre-opened with its own ``with db.begin():`` here,
+        # for the same reason test_verify_email_api.py's own swap
+        # is not: the endpoint itself opens the transaction it
+        # needs (app/api/auth.py's resend_verification calls
+        # ``with db.begin():`` directly).
+        with Session(bind=engine) as db:
+            yield db
 
-    with new_session(connection) as db:
-        with db.begin():
-            for _ in range(5):
-                db.add(
-                    AuthToken(
-                        user_id=user_id,
-                        purpose="email_verification",
-                        token_hash=hash_secure_token(
-                            generate_secure_token()
-                        ),
-                        created_at=now - timedelta(minutes=3),
-                        expires_at=now + timedelta(hours=24),
+    original_override = app.dependency_overrides[get_db]
+    app.dependency_overrides[get_db] = commit_per_request_db
+
+    throttle_window_start = datetime.now(timezone.utc)
+    user_id = None
+    email = f"resend-daily-{uuid.uuid4().hex}@example.com"
+
+    try:
+        with Session(bind=engine) as db:
+            with db.begin():
+                user = User(
+                    email=email,
+                    password_hash="isolated-test-hash",
+                    display_name="Resend Daily Limit Test",
+                )
+                db.add(user)
+                db.flush()
+                user_id = user.id
+
+        base = datetime.now(timezone.utc)
+
+        for i in range(5):
+            monkeypatch.setattr(
+                "app.services.verification_resend.datetime",
+                SimpleNamespace(
+                    now=(
+                        lambda tz=None, _t=base
+                        + timedelta(minutes=3 * i): _t
+                    )
+                ),
+            )
+
+            assert resend(client, email).status_code == 202
+
+        monkeypatch.setattr(
+            "app.services.verification_resend.datetime",
+            SimpleNamespace(
+                now=lambda tz=None, _t=base
+                + timedelta(minutes=15): _t
+            ),
+        )
+
+        # The five calls above are real now (see the function's
+        # own docstring), so their source-throttle rows are real
+        # too -- scrubbed here, before the sixth call, or the
+        # sixth trips the unrelated per-source ceiling exactly as
+        # it did before this fix existed.
+        clear_source_throttle_since(
+            "resend_verification_source", throttle_window_start
+        )
+
+        response = resend(client, email)
+
+        assert response.status_code == 202
+        assert len(sender.sent) == 5
+
+        with Session(bind=engine) as db:
+            assert (
+                db.scalar(
+                    select(func.count(AuthToken.id)).where(
+                        AuthToken.user_id == user_id
                     )
                 )
-
-    response = resend(client, email)
-
-    assert response.status_code == 202
-    assert sender.sent == []
-    assert token_count(connection, user_id) == 5
+                == 5
+            )
+    finally:
+        app.dependency_overrides[get_db] = original_override
+        clear_source_throttle_since(
+            "resend_verification_source", throttle_window_start
+        )
+        if user_id is not None:
+            delete_real_user(user_id)
 
 
 def test_delivery_failure_can_be_retried_after_cooldown(
     sandbox,
+    monkeypatch,
 ):
+    # CAUSE D (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds no privilege at all on auth_tokens.created_at, so this
+    # test cannot backdate the token's row directly, as it
+    # previously did. The cooldown elapsing is instead simulated by
+    # moving the clock the service reads for its own check
+    # (Approach C), not the row -- the real second row this test
+    # then checks for is still written with its own real timestamp.
     client, connection, sender = sandbox
     user_id, email = make_user(connection)
 
@@ -220,18 +335,11 @@ def test_delivery_failure_can_be_retried_after_cooldown(
     assert first.json() == {"status": "accepted"}
     assert token_count(connection, user_id) == 1
 
-    # Simulate the cooldown elapsing without sleeping.
-    with new_session(connection) as db:
-        with db.begin():
-            record = db.scalar(
-                select(AuthToken).where(
-                    AuthToken.user_id == user_id
-                )
-            )
-            record.created_at = (
-                datetime.now(timezone.utc)
-                - timedelta(minutes=3)
-            )
+    later = datetime.now(timezone.utc) + timedelta(minutes=3)
+    monkeypatch.setattr(
+        "app.services.verification_resend.datetime",
+        SimpleNamespace(now=lambda tz=None: later),
+    )
 
     sender.fail = False
     second = resend(client, email)

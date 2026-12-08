@@ -16,6 +16,7 @@ from app.core.security import (
 )
 from app.main import app
 from app.models import User, UserSession
+from tests._privileged_fixtures import expired_user_session, inactive_user
 
 
 PASSWORD = "PayFlow-Local-Session-Test-2026!"
@@ -170,24 +171,25 @@ def test_logout_without_cookie_is_idempotent(sandbox):
 
 
 def test_expired_session_is_rejected(sandbox):
-    client, connection = sandbox
-    _, _, raw_token = sign_in(client, connection)
+    # CAUSE D (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds no privilege at all on user_sessions.created_at, and
+    # expiry_after_creation requires expires_at > created_at, so no
+    # backdate through the application's own role can ever produce
+    # an already-expired row. The privileged fixture creates one
+    # directly, self-contained, with its own dedicated user; the
+    # application is still exercised for real, through the same
+    # /me endpoint and the same cookie-based session check every
+    # other test in this file uses.
+    client, _ = sandbox
 
-    with new_session(connection) as db:
-        with db.begin():
-            record = db.scalar(
-                select(UserSession).where(
-                    UserSession.token_hash == hash_secure_token(raw_token)
-                )
-            )
-            record.created_at = (
-                datetime.now(timezone.utc) - timedelta(hours=10)
-            )
-            record.expires_at = (
-                datetime.now(timezone.utc) - timedelta(hours=1)
-            )
+    with expired_user_session() as expired:
+        client.cookies.set(
+            "payflow_session",
+            expired["raw_token"],
+            path="/",
+        )
 
-    assert client.get("/api/v1/auth/me").status_code == 401
+        assert client.get("/api/v1/auth/me").status_code == 401
 
 
 def test_revoked_session_is_rejected(sandbox):
@@ -207,15 +209,51 @@ def test_revoked_session_is_rejected(sandbox):
 
 
 def test_inactive_user_session_is_rejected(sandbox):
-    client, connection = sandbox
-    user_id, _, _ = sign_in(client, connection)
+    # CAUSE B (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds no privilege at all on users.is_active, so flipping an
+    # already-signed-in user inactive through this file's runtime
+    # session -- as this test previously did -- can never succeed.
+    # The inactive user is instead its own dedicated, already
+    # committed row from the privileged fixture; a real, valid
+    # session for it is then inserted the ordinary way (an INSERT
+    # runtime already has full privilege for -- only is_active
+    # itself is withheld), so the only thing under test is the /me
+    # endpoint's inactive-user check, not login.
+    #
+    # Inserted through a fresh, separately-committing session, not
+    # this file's own sandbox connection: inserting a UserSession
+    # here takes PostgreSQL's automatic foreign-key-protective lock
+    # on the user row it references, through whichever connection
+    # does the INSERT. The sandbox's connection never commits (by
+    # design, for zero-residue isolation), so that lock would
+    # outlive this one write and block the privileged fixture's own
+    # cleanup, on a different connection, the moment this ``with``
+    # block exits.
+    client, _ = sandbox
 
-    with new_session(connection) as db:
-        with db.begin():
-            user = db.get(User, user_id)
-            user.is_active = False
+    with inactive_user() as inactive:
+        raw_token = generate_secure_token()
 
-    assert client.get("/api/v1/auth/me").status_code == 401
+        with Session(engine) as db:
+            with db.begin():
+                db.add(
+                    UserSession(
+                        user_id=inactive["user_id"],
+                        token_hash=hash_secure_token(raw_token),
+                        expires_at=(
+                            datetime.now(timezone.utc)
+                            + timedelta(hours=8)
+                        ),
+                    )
+                )
+
+        client.cookies.set(
+            "payflow_session",
+            raw_token,
+            path="/",
+        )
+
+        assert client.get("/api/v1/auth/me").status_code == 401
 
 
 def test_unverified_user_session_is_rejected(sandbox):

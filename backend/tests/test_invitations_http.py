@@ -12,7 +12,7 @@ through another organization's path.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -30,6 +30,8 @@ from app.models import (
     User,
 )
 from app.services.email_delivery import get_invitation_sender
+from app.services.session_auth import authenticate_and_create_session
+from tests._privileged_fixtures import expired_invitation
 
 
 PASSWORD = "PayFlow-Invitation-Http-Test-2026!"
@@ -454,32 +456,98 @@ def test_inviting_while_a_pending_invitation_exists_is_refused(
 def test_reinviting_after_the_pending_invitation_expired_succeeds(
     sandbox,
 ):
+    # CAUSE D (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds no privilege at all on
+    # organization_invitations.created_at, and expiry_after_creation
+    # requires expires_at > created_at, so no backdate through the
+    # application's own role -- as this test previously attempted --
+    # can ever produce an already-expired row. This file's own
+    # sandbox organization is itself never committed until test
+    # teardown, so the privileged fixture cannot extend it either
+    # (an uncommitted parent row is invisible to the migrator's own
+    # connection) -- it is self-contained instead, with its own
+    # dedicated organization and owner, and the test logs in as
+    # that owner to reissue through the real HTTP adapter under
+    # test, exactly as every other test in this file does.
+    #
+    # The request below runs against a temporary, separately-
+    # committing override, not this fixture's own shared, never-
+    # committed connection: issuing takes an explicit
+    # ``SELECT ... FOR UPDATE`` on the owner's own
+    # OrganizationMembership row inside issue_organization_
+    # invitation(). That lock, taken through the sandbox's shared
+    # connection, would outlive the call and block the privileged
+    # fixture's own cleanup, on a different connection, the moment
+    # this ``with`` block exits. The override is swapped for just
+    # this request and restored immediately after.
+    #
+    # Logging in as this owner is deliberately NOT done through the
+    # real ``/login`` endpoint. ``enforce_login_source_limit`` takes
+    # a ``pg_advisory_xact_lock`` keyed by the client's source
+    # address, identical for every ``TestClient`` call in the whole
+    # suite; the sandbox fixture's own setup already logs in once
+    # on its shared, savepoint-mode connection and holds that same
+    # lock (advisory locks are scoped to the real underlying
+    # transaction, not a savepoint) until the sandbox's own teardown
+    # -- so a second, concurrent request for the same lock here
+    # would deadlock against the sandbox's own fixture setup.
+    # Calling the session-creation service directly, the same way
+    # the endpoint itself does right after that same guard, creates
+    # a real, committed session without ever contending for it.
+    # ``issue()`` -- the actual behaviour under test -- still goes
+    # through the real HTTP adapter.
     email = "expired-then-reinvited@example.com"
-    first = issue(sandbox, email=email)
-    assert first.status_code == 201
 
-    with new_session(sandbox["connection"]) as db:
-        with db.begin():
-            record = db.scalar(
-                select(OrganizationInvitation).where(
-                    OrganizationInvitation.organization_id
-                    == sandbox["own_id"],
-                    OrganizationInvitation.email == email,
+    original_override = app.dependency_overrides[get_db]
+
+    def commit_per_request_db():
+        # Not wrapped in its own `with db.begin():` here: the real
+        # issuance endpoint opens the transaction it needs itself,
+        # the same as the sandbox fixture's own override. Pre-
+        # opening one here conflicts with that and raises
+        # ``InvalidRequestError`` the moment the endpoint tries to
+        # begin its own.
+        with Session(bind=engine) as db:
+            yield db
+
+    with expired_invitation(
+        email=email,
+        owner_password_hash=hash_password(PASSWORD),
+    ) as expired:
+        with Session(bind=engine) as login_db:
+            with login_db.begin():
+                raw_session_token = authenticate_and_create_session(
+                    login_db,
+                    expired["owner_email"],
+                    PASSWORD,
                 )
-            )
-            record.created_at = (
-                datetime.now(timezone.utc) - timedelta(days=10)
-            )
-            record.expires_at = (
-                datetime.now(timezone.utc) - timedelta(days=1)
-            )
 
-    second = issue(sandbox, email=email)
+        assert raw_session_token is not None
 
-    assert second.status_code == 201, second.text
-    assert second.json()["invitation_id"] != (
-        first.json()["invitation_id"]
-    )
+        sandbox["client"].cookies.clear()
+        sandbox["client"].cookies.set(
+            "payflow_session", raw_session_token, path="/"
+        )
+
+        app.dependency_overrides[get_db] = commit_per_request_db
+
+        try:
+            csrf = sandbox["client"].get("/api/v1/auth/csrf")
+            assert csrf.status_code == 200
+            sandbox["csrf"] = csrf.json()["token"]
+
+            second = issue(
+                sandbox,
+                email=email,
+                organization_id=expired["organization_id"],
+            )
+        finally:
+            app.dependency_overrides[get_db] = original_override
+
+        assert second.status_code == 201, second.text
+        assert second.json()["invitation_id"] != (
+            str(expired["invitation_id"])
+        )
 
 
 def test_an_invalid_email_is_rejected_by_the_schema(sandbox):

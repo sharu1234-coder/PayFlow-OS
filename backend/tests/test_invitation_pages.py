@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
@@ -35,6 +35,7 @@ from app.services.invitation_issuance import (
     issue_organization_invitation,
 )
 from app.services.session_csrf import csrf_token_for_session
+from tests._privileged_fixtures import expired_invitation
 
 
 PASSWORD = "PayFlow-Invitation-Page-Test-2026!"
@@ -284,24 +285,22 @@ def test_matching_account_viewer_sees_the_accept_form(sandbox):
 
 
 def test_expired_invitation_says_so(sandbox):
-    issued = issue(sandbox)
+    # CAUSE D (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds no privilege at all on
+    # organization_invitations.created_at, and expiry_after_creation
+    # requires expires_at > created_at, so no backdate through the
+    # application's own role -- as this test previously attempted --
+    # can ever produce an already-expired row. The privileged
+    # fixture creates one directly, self-contained in its own
+    # dedicated organization; landing() only ever reads
+    # sandbox["client"], so the page is still rendered for real.
+    email = f"expired-page-{uuid.uuid4().hex}@example.com"
 
-    with new_session(sandbox["connection"]) as db:
-        with db.begin():
-            record = db.get(
-                OrganizationInvitation, issued.invitation_id
-            )
-            record.created_at = (
-                datetime.now(timezone.utc) - timedelta(days=10)
-            )
-            record.expires_at = (
-                datetime.now(timezone.utc) - timedelta(days=1)
-            )
+    with expired_invitation(email=email) as expired:
+        response = landing(sandbox, expired["raw_token"])
 
-    response = landing(sandbox, issued.raw_token)
-
-    assert response.status_code == 200
-    assert "expired" in response.text.lower()
+        assert response.status_code == 200
+        assert "expired" in response.text.lower()
 
 
 def test_revoked_invitation_says_so(sandbox):
