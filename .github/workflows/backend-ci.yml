@@ -194,6 +194,11 @@ jobs:
           {
             echo "port = ${PAYFLOW_CI_PGPORT}"
             echo "listen_addresses = '127.0.0.1'"
+            # The packaged default points this at /var/run/postgresql,
+            # which the runner user cannot write to. Every CI script
+            # already connects over the explicit TCP loopback above,
+            # so the Unix socket is disabled rather than relocated.
+            echo "unix_socket_directories = ''"
           } >> "${RUNNER_TEMP}/pgdata/postgresql.conf"
 
           PG_START_STATUS=0
