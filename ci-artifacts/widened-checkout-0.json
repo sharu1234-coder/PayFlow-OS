@@ -1,0 +1,2322 @@
+{
+ "failures": [
+  "runtime checkout UPDATE is exactly status, completed_at and attempt_id",
+  "runtime cannot UPDATE checkout expires_at"
+ ],
+ "revision": [
+  "1cf9e4df2da2"
+ ],
+ "roles": {
+  "payflow_migrator": {
+   "database": {
+    "CONNECT": true,
+    "CREATE": true,
+    "TEMPORARY": true
+   },
+   "functions": [
+    "payflow.assert_payment_reference_ownership",
+    "payflow.assert_refund_immutability"
+   ],
+   "schema_payflow": {
+    "CREATE": true,
+    "USAGE": true
+   },
+   "sequences": [],
+   "tables": {
+    "alembic_version": {
+     "columns": {
+      "INSERT": [
+       "version_num"
+      ],
+      "REFERENCES": [
+       "version_num"
+      ],
+      "SELECT": [
+       "version_num"
+      ],
+      "UPDATE": [
+       "version_num"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "audit_events": {
+     "columns": {
+      "INSERT": [
+       "action",
+       "actor_user_id",
+       "created_at",
+       "id",
+       "organization_id",
+       "payload",
+       "subject_id",
+       "subject_type"
+      ],
+      "REFERENCES": [
+       "action",
+       "actor_user_id",
+       "created_at",
+       "id",
+       "organization_id",
+       "payload",
+       "subject_id",
+       "subject_type"
+      ],
+      "SELECT": [
+       "action",
+       "actor_user_id",
+       "created_at",
+       "id",
+       "organization_id",
+       "payload",
+       "subject_id",
+       "subject_type"
+      ],
+      "UPDATE": [
+       "action",
+       "actor_user_id",
+       "created_at",
+       "id",
+       "organization_id",
+       "payload",
+       "subject_id",
+       "subject_type"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "auth_tokens": {
+     "columns": {
+      "INSERT": [
+       "consumed_at",
+       "created_at",
+       "expires_at",
+       "id",
+       "purpose",
+       "token_hash",
+       "user_id"
+      ],
+      "REFERENCES": [
+       "consumed_at",
+       "created_at",
+       "expires_at",
+       "id",
+       "purpose",
+       "token_hash",
+       "user_id"
+      ],
+      "SELECT": [
+       "consumed_at",
+       "created_at",
+       "expires_at",
+       "id",
+       "purpose",
+       "token_hash",
+       "user_id"
+      ],
+      "UPDATE": [
+       "consumed_at",
+       "created_at",
+       "expires_at",
+       "id",
+       "purpose",
+       "token_hash",
+       "user_id"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "checkout_sessions": {
+     "columns": {
+      "INSERT": [
+       "attempt_id",
+       "completed_at",
+       "created_at",
+       "created_by_key_identifier",
+       "created_by_user_id",
+       "created_via",
+       "expires_at",
+       "id",
+       "idempotency_fingerprint",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "return_url",
+       "session_token_sha256",
+       "status"
+      ],
+      "REFERENCES": [
+       "attempt_id",
+       "completed_at",
+       "created_at",
+       "created_by_key_identifier",
+       "created_by_user_id",
+       "created_via",
+       "expires_at",
+       "id",
+       "idempotency_fingerprint",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "return_url",
+       "session_token_sha256",
+       "status"
+      ],
+      "SELECT": [
+       "attempt_id",
+       "completed_at",
+       "created_at",
+       "created_by_key_identifier",
+       "created_by_user_id",
+       "created_via",
+       "expires_at",
+       "id",
+       "idempotency_fingerprint",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "return_url",
+       "session_token_sha256",
+       "status"
+      ],
+      "UPDATE": [
+       "attempt_id",
+       "completed_at",
+       "created_at",
+       "created_by_key_identifier",
+       "created_by_user_id",
+       "created_via",
+       "expires_at",
+       "id",
+       "idempotency_fingerprint",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "return_url",
+       "session_token_sha256",
+       "status"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "merchant_api_credential_scopes": {
+     "columns": {
+      "INSERT": [
+       "credential_id",
+       "scope"
+      ],
+      "REFERENCES": [
+       "credential_id",
+       "scope"
+      ],
+      "SELECT": [
+       "credential_id",
+       "scope"
+      ],
+      "UPDATE": [
+       "credential_id",
+       "scope"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "merchant_api_credentials": {
+     "columns": {
+      "INSERT": [
+       "created_at",
+       "created_by_user_id",
+       "environment",
+       "expires_at",
+       "id",
+       "key_identifier",
+       "label",
+       "last_used_at",
+       "organization_id",
+       "revoked_at",
+       "revoked_by_user_id",
+       "rotates_credential_id",
+       "secret_sha256",
+       "status",
+       "usage_count"
+      ],
+      "REFERENCES": [
+       "created_at",
+       "created_by_user_id",
+       "environment",
+       "expires_at",
+       "id",
+       "key_identifier",
+       "label",
+       "last_used_at",
+       "organization_id",
+       "revoked_at",
+       "revoked_by_user_id",
+       "rotates_credential_id",
+       "secret_sha256",
+       "status",
+       "usage_count"
+      ],
+      "SELECT": [
+       "created_at",
+       "created_by_user_id",
+       "environment",
+       "expires_at",
+       "id",
+       "key_identifier",
+       "label",
+       "last_used_at",
+       "organization_id",
+       "revoked_at",
+       "revoked_by_user_id",
+       "rotates_credential_id",
+       "secret_sha256",
+       "status",
+       "usage_count"
+      ],
+      "UPDATE": [
+       "created_at",
+       "created_by_user_id",
+       "environment",
+       "expires_at",
+       "id",
+       "key_identifier",
+       "label",
+       "last_used_at",
+       "organization_id",
+       "revoked_at",
+       "revoked_by_user_id",
+       "rotates_credential_id",
+       "secret_sha256",
+       "status",
+       "usage_count"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "merchant_profiles": {
+     "columns": {
+      "INSERT": [
+       "business_name",
+       "created_at",
+       "id",
+       "onboarding_status",
+       "organization_id"
+      ],
+      "REFERENCES": [
+       "business_name",
+       "created_at",
+       "id",
+       "onboarding_status",
+       "organization_id"
+      ],
+      "SELECT": [
+       "business_name",
+       "created_at",
+       "id",
+       "onboarding_status",
+       "organization_id"
+      ],
+      "UPDATE": [
+       "business_name",
+       "created_at",
+       "id",
+       "onboarding_status",
+       "organization_id"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "organization_invitations": {
+     "columns": {
+      "INSERT": [
+       "accepted_at",
+       "accepted_user_id",
+       "created_at",
+       "email",
+       "expires_at",
+       "id",
+       "invited_by_user_id",
+       "organization_id",
+       "revoked_at",
+       "role",
+       "token_hash"
+      ],
+      "REFERENCES": [
+       "accepted_at",
+       "accepted_user_id",
+       "created_at",
+       "email",
+       "expires_at",
+       "id",
+       "invited_by_user_id",
+       "organization_id",
+       "revoked_at",
+       "role",
+       "token_hash"
+      ],
+      "SELECT": [
+       "accepted_at",
+       "accepted_user_id",
+       "created_at",
+       "email",
+       "expires_at",
+       "id",
+       "invited_by_user_id",
+       "organization_id",
+       "revoked_at",
+       "role",
+       "token_hash"
+      ],
+      "UPDATE": [
+       "accepted_at",
+       "accepted_user_id",
+       "created_at",
+       "email",
+       "expires_at",
+       "id",
+       "invited_by_user_id",
+       "organization_id",
+       "revoked_at",
+       "role",
+       "token_hash"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "organization_memberships": {
+     "columns": {
+      "INSERT": [
+       "created_at",
+       "id",
+       "organization_id",
+       "role",
+       "status",
+       "user_id"
+      ],
+      "REFERENCES": [
+       "created_at",
+       "id",
+       "organization_id",
+       "role",
+       "status",
+       "user_id"
+      ],
+      "SELECT": [
+       "created_at",
+       "id",
+       "organization_id",
+       "role",
+       "status",
+       "user_id"
+      ],
+      "UPDATE": [
+       "created_at",
+       "id",
+       "organization_id",
+       "role",
+       "status",
+       "user_id"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "organizations": {
+     "columns": {
+      "INSERT": [
+       "created_at",
+       "id",
+       "name",
+       "slug",
+       "status"
+      ],
+      "REFERENCES": [
+       "created_at",
+       "id",
+       "name",
+       "slug",
+       "status"
+      ],
+      "SELECT": [
+       "created_at",
+       "id",
+       "name",
+       "slug",
+       "status"
+      ],
+      "UPDATE": [
+       "created_at",
+       "id",
+       "name",
+       "slug",
+       "status"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "payment_attempt_idempotency_records": {
+     "columns": {
+      "INSERT": [
+       "attempt_number",
+       "created_at",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ],
+      "REFERENCES": [
+       "attempt_number",
+       "created_at",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ],
+      "SELECT": [
+       "attempt_number",
+       "created_at",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ],
+      "UPDATE": [
+       "attempt_number",
+       "created_at",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "payment_attempt_transitions": {
+     "columns": {
+      "INSERT": [
+       "attempt_id",
+       "evidence_id",
+       "from_status",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "reason",
+       "to_status",
+       "trigger"
+      ],
+      "REFERENCES": [
+       "attempt_id",
+       "evidence_id",
+       "from_status",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "reason",
+       "to_status",
+       "trigger"
+      ],
+      "SELECT": [
+       "attempt_id",
+       "evidence_id",
+       "from_status",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "reason",
+       "to_status",
+       "trigger"
+      ],
+      "UPDATE": [
+       "attempt_id",
+       "evidence_id",
+       "from_status",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "reason",
+       "to_status",
+       "trigger"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "payment_attempts": {
+     "columns": {
+      "INSERT": [
+       "amount_minor_units",
+       "attempt_number",
+       "created_at",
+       "currency",
+       "id",
+       "order_id",
+       "organization_id",
+       "pending_reconciliation_count",
+       "provider_code",
+       "provider_payment_id",
+       "refunded_minor_units",
+       "status"
+      ],
+      "REFERENCES": [
+       "amount_minor_units",
+       "attempt_number",
+       "created_at",
+       "currency",
+       "id",
+       "order_id",
+       "organization_id",
+       "pending_reconciliation_count",
+       "provider_code",
+       "provider_payment_id",
+       "refunded_minor_units",
+       "status"
+      ],
+      "SELECT": [
+       "amount_minor_units",
+       "attempt_number",
+       "created_at",
+       "currency",
+       "id",
+       "order_id",
+       "organization_id",
+       "pending_reconciliation_count",
+       "provider_code",
+       "provider_payment_id",
+       "refunded_minor_units",
+       "status"
+      ],
+      "UPDATE": [
+       "amount_minor_units",
+       "attempt_number",
+       "created_at",
+       "currency",
+       "id",
+       "order_id",
+       "organization_id",
+       "pending_reconciliation_count",
+       "provider_code",
+       "provider_payment_id",
+       "refunded_minor_units",
+       "status"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "payment_audit_events": {
+     "columns": {
+      "INSERT": [
+       "actor_id",
+       "actor_type",
+       "correlation_id",
+       "dedupe_key",
+       "event_metadata",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "outcome",
+       "related_order_id",
+       "subject_id",
+       "subject_type"
+      ],
+      "REFERENCES": [
+       "actor_id",
+       "actor_type",
+       "correlation_id",
+       "dedupe_key",
+       "event_metadata",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "outcome",
+       "related_order_id",
+       "subject_id",
+       "subject_type"
+      ],
+      "SELECT": [
+       "actor_id",
+       "actor_type",
+       "correlation_id",
+       "dedupe_key",
+       "event_metadata",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "outcome",
+       "related_order_id",
+       "subject_id",
+       "subject_type"
+      ],
+      "UPDATE": [
+       "actor_id",
+       "actor_type",
+       "correlation_id",
+       "dedupe_key",
+       "event_metadata",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "outcome",
+       "related_order_id",
+       "subject_id",
+       "subject_type"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "payment_idempotency_records": {
+     "columns": {
+      "INSERT": [
+       "created_at",
+       "id",
+       "idempotency_key",
+       "operation",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ],
+      "REFERENCES": [
+       "created_at",
+       "id",
+       "idempotency_key",
+       "operation",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ],
+      "SELECT": [
+       "created_at",
+       "id",
+       "idempotency_key",
+       "operation",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ],
+      "UPDATE": [
+       "created_at",
+       "id",
+       "idempotency_key",
+       "operation",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "payment_orders": {
+     "columns": {
+      "INSERT": [
+       "amount_minor_units",
+       "created_at",
+       "currency",
+       "id",
+       "merchant_order_reference",
+       "organization_id",
+       "status"
+      ],
+      "REFERENCES": [
+       "amount_minor_units",
+       "created_at",
+       "currency",
+       "id",
+       "merchant_order_reference",
+       "organization_id",
+       "status"
+      ],
+      "SELECT": [
+       "amount_minor_units",
+       "created_at",
+       "currency",
+       "id",
+       "merchant_order_reference",
+       "organization_id",
+       "status"
+      ],
+      "UPDATE": [
+       "amount_minor_units",
+       "created_at",
+       "currency",
+       "id",
+       "merchant_order_reference",
+       "organization_id",
+       "status"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "payment_reference_registry": {
+     "columns": {
+      "INSERT": [
+       "claimed_at",
+       "organization_id",
+       "owner_attempt_id",
+       "provider_code",
+       "provider_payment_id",
+       "retired_at",
+       "state"
+      ],
+      "REFERENCES": [
+       "claimed_at",
+       "organization_id",
+       "owner_attempt_id",
+       "provider_code",
+       "provider_payment_id",
+       "retired_at",
+       "state"
+      ],
+      "SELECT": [
+       "claimed_at",
+       "organization_id",
+       "owner_attempt_id",
+       "provider_code",
+       "provider_payment_id",
+       "retired_at",
+       "state"
+      ],
+      "UPDATE": [
+       "claimed_at",
+       "organization_id",
+       "owner_attempt_id",
+       "provider_code",
+       "provider_payment_id",
+       "retired_at",
+       "state"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "payment_refunds": {
+     "columns": {
+      "INSERT": [
+       "amount_minor_units",
+       "attempt_id",
+       "completed_at",
+       "created_at",
+       "currency",
+       "failure_code",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "provider_code",
+       "provider_refund_id",
+       "reason",
+       "requested_by_key_identifier",
+       "requested_by_user_id",
+       "requested_via",
+       "status"
+      ],
+      "REFERENCES": [
+       "amount_minor_units",
+       "attempt_id",
+       "completed_at",
+       "created_at",
+       "currency",
+       "failure_code",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "provider_code",
+       "provider_refund_id",
+       "reason",
+       "requested_by_key_identifier",
+       "requested_by_user_id",
+       "requested_via",
+       "status"
+      ],
+      "SELECT": [
+       "amount_minor_units",
+       "attempt_id",
+       "completed_at",
+       "created_at",
+       "currency",
+       "failure_code",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "provider_code",
+       "provider_refund_id",
+       "reason",
+       "requested_by_key_identifier",
+       "requested_by_user_id",
+       "requested_via",
+       "status"
+      ],
+      "UPDATE": [
+       "amount_minor_units",
+       "attempt_id",
+       "completed_at",
+       "created_at",
+       "currency",
+       "failure_code",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "provider_code",
+       "provider_refund_id",
+       "reason",
+       "requested_by_key_identifier",
+       "requested_by_user_id",
+       "requested_via",
+       "status"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "provider_accounts": {
+     "columns": {
+      "INSERT": [
+       "created_at",
+       "environment",
+       "organization_id",
+       "payment_scenario",
+       "provider_account_ref",
+       "provider_code",
+       "refund_scenario",
+       "status",
+       "suspended_at"
+      ],
+      "REFERENCES": [
+       "created_at",
+       "environment",
+       "organization_id",
+       "payment_scenario",
+       "provider_account_ref",
+       "provider_code",
+       "refund_scenario",
+       "status",
+       "suspended_at"
+      ],
+      "SELECT": [
+       "created_at",
+       "environment",
+       "organization_id",
+       "payment_scenario",
+       "provider_account_ref",
+       "provider_code",
+       "refund_scenario",
+       "status",
+       "suspended_at"
+      ],
+      "UPDATE": [
+       "created_at",
+       "environment",
+       "organization_id",
+       "payment_scenario",
+       "provider_account_ref",
+       "provider_code",
+       "refund_scenario",
+       "status",
+       "suspended_at"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "provider_event_inbox": {
+     "columns": {
+      "INSERT": [
+       "event_id",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "payload_sha256",
+       "processed_at",
+       "provider_code",
+       "provider_object_id",
+       "received_at",
+       "signed_at",
+       "status"
+      ],
+      "REFERENCES": [
+       "event_id",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "payload_sha256",
+       "processed_at",
+       "provider_code",
+       "provider_object_id",
+       "received_at",
+       "signed_at",
+       "status"
+      ],
+      "SELECT": [
+       "event_id",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "payload_sha256",
+       "processed_at",
+       "provider_code",
+       "provider_object_id",
+       "received_at",
+       "signed_at",
+       "status"
+      ],
+      "UPDATE": [
+       "event_id",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "payload_sha256",
+       "processed_at",
+       "provider_code",
+       "provider_object_id",
+       "received_at",
+       "signed_at",
+       "status"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "provider_webhook_credentials": {
+     "columns": {
+      "INSERT": [
+       "aad_sha256",
+       "activated_at",
+       "ciphertext",
+       "created_at",
+       "dek_wrap_algorithm",
+       "endpoint_id",
+       "envelope_version",
+       "id",
+       "kek_key_id",
+       "kek_key_version",
+       "kek_provider",
+       "key_id",
+       "nonce",
+       "organization_id",
+       "provisioned_by",
+       "retired_at",
+       "revoked_at",
+       "status",
+       "verification_grace_until",
+       "version",
+       "wrapped_dek"
+      ],
+      "REFERENCES": [
+       "aad_sha256",
+       "activated_at",
+       "ciphertext",
+       "created_at",
+       "dek_wrap_algorithm",
+       "endpoint_id",
+       "envelope_version",
+       "id",
+       "kek_key_id",
+       "kek_key_version",
+       "kek_provider",
+       "key_id",
+       "nonce",
+       "organization_id",
+       "provisioned_by",
+       "retired_at",
+       "revoked_at",
+       "status",
+       "verification_grace_until",
+       "version",
+       "wrapped_dek"
+      ],
+      "SELECT": [
+       "aad_sha256",
+       "activated_at",
+       "ciphertext",
+       "created_at",
+       "dek_wrap_algorithm",
+       "endpoint_id",
+       "envelope_version",
+       "id",
+       "kek_key_id",
+       "kek_key_version",
+       "kek_provider",
+       "key_id",
+       "nonce",
+       "organization_id",
+       "provisioned_by",
+       "retired_at",
+       "revoked_at",
+       "status",
+       "verification_grace_until",
+       "version",
+       "wrapped_dek"
+      ],
+      "UPDATE": [
+       "aad_sha256",
+       "activated_at",
+       "ciphertext",
+       "created_at",
+       "dek_wrap_algorithm",
+       "endpoint_id",
+       "envelope_version",
+       "id",
+       "kek_key_id",
+       "kek_key_version",
+       "kek_provider",
+       "key_id",
+       "nonce",
+       "organization_id",
+       "provisioned_by",
+       "retired_at",
+       "revoked_at",
+       "status",
+       "verification_grace_until",
+       "version",
+       "wrapped_dek"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "provider_webhook_endpoints": {
+     "columns": {
+      "INSERT": [
+       "created_at",
+       "disabled_at",
+       "endpoint_token_sha256",
+       "id",
+       "organization_id",
+       "provider_account_ref",
+       "provider_code",
+       "status"
+      ],
+      "REFERENCES": [
+       "created_at",
+       "disabled_at",
+       "endpoint_token_sha256",
+       "id",
+       "organization_id",
+       "provider_account_ref",
+       "provider_code",
+       "status"
+      ],
+      "SELECT": [
+       "created_at",
+       "disabled_at",
+       "endpoint_token_sha256",
+       "id",
+       "organization_id",
+       "provider_account_ref",
+       "provider_code",
+       "status"
+      ],
+      "UPDATE": [
+       "created_at",
+       "disabled_at",
+       "endpoint_token_sha256",
+       "id",
+       "organization_id",
+       "provider_account_ref",
+       "provider_code",
+       "status"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "request_throttle_attempts": {
+     "columns": {
+      "INSERT": [
+       "id",
+       "occurred_at",
+       "organization_id",
+       "scope",
+       "subject"
+      ],
+      "REFERENCES": [
+       "id",
+       "occurred_at",
+       "organization_id",
+       "scope",
+       "subject"
+      ],
+      "SELECT": [
+       "id",
+       "occurred_at",
+       "organization_id",
+       "scope",
+       "subject"
+      ],
+      "UPDATE": [
+       "id",
+       "occurred_at",
+       "organization_id",
+       "scope",
+       "subject"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "source_throttle_attempts": {
+     "columns": {
+      "INSERT": [
+       "fingerprint",
+       "id",
+       "occurred_at",
+       "scope"
+      ],
+      "REFERENCES": [
+       "fingerprint",
+       "id",
+       "occurred_at",
+       "scope"
+      ],
+      "SELECT": [
+       "fingerprint",
+       "id",
+       "occurred_at",
+       "scope"
+      ],
+      "UPDATE": [
+       "fingerprint",
+       "id",
+       "occurred_at",
+       "scope"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "user_sessions": {
+     "columns": {
+      "INSERT": [
+       "created_at",
+       "expires_at",
+       "id",
+       "revoked_at",
+       "token_hash",
+       "user_id"
+      ],
+      "REFERENCES": [
+       "created_at",
+       "expires_at",
+       "id",
+       "revoked_at",
+       "token_hash",
+       "user_id"
+      ],
+      "SELECT": [
+       "created_at",
+       "expires_at",
+       "id",
+       "revoked_at",
+       "token_hash",
+       "user_id"
+      ],
+      "UPDATE": [
+       "created_at",
+       "expires_at",
+       "id",
+       "revoked_at",
+       "token_hash",
+       "user_id"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "users": {
+     "columns": {
+      "INSERT": [
+       "created_at",
+       "display_name",
+       "email",
+       "email_verified_at",
+       "id",
+       "is_active",
+       "password_hash"
+      ],
+      "REFERENCES": [
+       "created_at",
+       "display_name",
+       "email",
+       "email_verified_at",
+       "id",
+       "is_active",
+       "password_hash"
+      ],
+      "SELECT": [
+       "created_at",
+       "display_name",
+       "email",
+       "email_verified_at",
+       "id",
+       "is_active",
+       "password_hash"
+      ],
+      "UPDATE": [
+       "created_at",
+       "display_name",
+       "email",
+       "email_verified_at",
+       "id",
+       "is_active",
+       "password_hash"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    },
+    "webhook_quarantine_audit": {
+     "columns": {
+      "INSERT": [
+       "event_id",
+       "from_status",
+       "id",
+       "organization_id",
+       "processor_identity",
+       "provider_code",
+       "reason_code",
+       "to_status",
+       "transitioned_at"
+      ],
+      "REFERENCES": [
+       "event_id",
+       "from_status",
+       "id",
+       "organization_id",
+       "processor_identity",
+       "provider_code",
+       "reason_code",
+       "to_status",
+       "transitioned_at"
+      ],
+      "SELECT": [
+       "event_id",
+       "from_status",
+       "id",
+       "organization_id",
+       "processor_identity",
+       "provider_code",
+       "reason_code",
+       "to_status",
+       "transitioned_at"
+      ],
+      "UPDATE": [
+       "event_id",
+       "from_status",
+       "id",
+       "organization_id",
+       "processor_identity",
+       "provider_code",
+       "reason_code",
+       "to_status",
+       "transitioned_at"
+      ]
+     },
+     "table_level": {
+      "DELETE": true,
+      "INSERT": true,
+      "REFERENCES": true,
+      "SELECT": true,
+      "TRIGGER": true,
+      "TRUNCATE": true,
+      "UPDATE": true
+     }
+    }
+   }
+  },
+  "payflow_runtime": {
+   "database": {
+    "CONNECT": true,
+    "CREATE": false,
+    "TEMPORARY": false
+   },
+   "functions": [],
+   "schema_payflow": {
+    "CREATE": false,
+    "USAGE": true
+   },
+   "sequences": [],
+   "tables": {
+    "audit_events": {
+     "columns": {
+      "INSERT": [
+       "action",
+       "actor_user_id",
+       "organization_id",
+       "payload",
+       "subject_id",
+       "subject_type"
+      ],
+      "SELECT": [
+       "created_at",
+       "id"
+      ]
+     },
+     "table_level": {}
+    },
+    "auth_tokens": {
+     "columns": {
+      "INSERT": [
+       "consumed_at",
+       "expires_at",
+       "purpose",
+       "token_hash",
+       "user_id"
+      ],
+      "SELECT": [
+       "consumed_at",
+       "created_at",
+       "expires_at",
+       "id",
+       "purpose",
+       "token_hash",
+       "user_id"
+      ],
+      "UPDATE": [
+       "consumed_at"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "checkout_sessions": {
+     "columns": {
+      "INSERT": [
+       "created_at",
+       "created_by_key_identifier",
+       "created_by_user_id",
+       "created_via",
+       "expires_at",
+       "id",
+       "idempotency_fingerprint",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "return_url",
+       "session_token_sha256",
+       "status"
+      ],
+      "SELECT": [
+       "attempt_id",
+       "completed_at",
+       "created_at",
+       "created_by_key_identifier",
+       "created_by_user_id",
+       "created_via",
+       "expires_at",
+       "id",
+       "idempotency_fingerprint",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "return_url",
+       "session_token_sha256",
+       "status"
+      ],
+      "UPDATE": [
+       "attempt_id",
+       "completed_at",
+       "expires_at",
+       "status"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "merchant_api_credential_scopes": {
+     "columns": {
+      "INSERT": [
+       "credential_id",
+       "scope"
+      ],
+      "SELECT": [
+       "credential_id",
+       "scope"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "merchant_api_credentials": {
+     "columns": {
+      "INSERT": [
+       "created_at",
+       "created_by_user_id",
+       "environment",
+       "expires_at",
+       "id",
+       "key_identifier",
+       "label",
+       "organization_id",
+       "rotates_credential_id",
+       "secret_sha256",
+       "status"
+      ],
+      "SELECT": [
+       "created_at",
+       "created_by_user_id",
+       "environment",
+       "expires_at",
+       "id",
+       "key_identifier",
+       "label",
+       "last_used_at",
+       "organization_id",
+       "revoked_at",
+       "revoked_by_user_id",
+       "rotates_credential_id",
+       "secret_sha256",
+       "status",
+       "usage_count"
+      ],
+      "UPDATE": [
+       "last_used_at",
+       "revoked_at",
+       "revoked_by_user_id",
+       "status",
+       "usage_count"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "merchant_profiles": {
+     "columns": {
+      "INSERT": [
+       "business_name",
+       "onboarding_status",
+       "organization_id"
+      ],
+      "SELECT": [
+       "business_name",
+       "created_at",
+       "id",
+       "onboarding_status",
+       "organization_id"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "organization_invitations": {
+     "columns": {
+      "INSERT": [
+       "accepted_at",
+       "accepted_user_id",
+       "email",
+       "expires_at",
+       "invited_by_user_id",
+       "organization_id",
+       "revoked_at",
+       "role",
+       "token_hash"
+      ],
+      "SELECT": [
+       "accepted_at",
+       "accepted_user_id",
+       "created_at",
+       "email",
+       "expires_at",
+       "id",
+       "invited_by_user_id",
+       "organization_id",
+       "revoked_at",
+       "role",
+       "token_hash"
+      ],
+      "UPDATE": [
+       "accepted_at",
+       "accepted_user_id",
+       "revoked_at"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "organization_memberships": {
+     "columns": {
+      "INSERT": [
+       "organization_id",
+       "role",
+       "status",
+       "user_id"
+      ],
+      "SELECT": [
+       "created_at",
+       "id",
+       "organization_id",
+       "role",
+       "status",
+       "user_id"
+      ],
+      "UPDATE": [
+       "role",
+       "status"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "organizations": {
+     "columns": {
+      "INSERT": [
+       "name",
+       "slug"
+      ],
+      "SELECT": [
+       "created_at",
+       "id",
+       "name",
+       "slug",
+       "status"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "payment_attempt_idempotency_records": {
+     "columns": {
+      "INSERT": [
+       "attempt_number",
+       "created_at",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ],
+      "SELECT": [
+       "attempt_number",
+       "created_at",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ],
+      "UPDATE": [
+       "attempt_number",
+       "status"
+      ]
+     },
+     "table_level": {
+      "INSERT": true,
+      "SELECT": true
+     }
+    },
+    "payment_attempt_transitions": {
+     "columns": {
+      "INSERT": [
+       "attempt_id",
+       "evidence_id",
+       "from_status",
+       "organization_id",
+       "reason",
+       "to_status",
+       "trigger"
+      ],
+      "SELECT": [
+       "attempt_id",
+       "evidence_id",
+       "from_status",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "reason",
+       "to_status",
+       "trigger"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "payment_attempts": {
+     "columns": {
+      "INSERT": [
+       "amount_minor_units",
+       "attempt_number",
+       "currency",
+       "id",
+       "order_id",
+       "organization_id",
+       "provider_code",
+       "provider_payment_id",
+       "status"
+      ],
+      "SELECT": [
+       "amount_minor_units",
+       "attempt_number",
+       "created_at",
+       "currency",
+       "id",
+       "order_id",
+       "organization_id",
+       "pending_reconciliation_count",
+       "provider_code",
+       "provider_payment_id",
+       "refunded_minor_units",
+       "status"
+      ],
+      "UPDATE": [
+       "pending_reconciliation_count",
+       "refunded_minor_units",
+       "status"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "payment_audit_events": {
+     "columns": {
+      "INSERT": [
+       "actor_id",
+       "actor_type",
+       "correlation_id",
+       "dedupe_key",
+       "event_metadata",
+       "event_type",
+       "organization_id",
+       "outcome",
+       "related_order_id",
+       "subject_id",
+       "subject_type"
+      ],
+      "SELECT": [
+       "actor_id",
+       "actor_type",
+       "correlation_id",
+       "event_metadata",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "outcome",
+       "related_order_id",
+       "subject_id",
+       "subject_type"
+      ]
+     },
+     "table_level": {}
+    },
+    "payment_idempotency_records": {
+     "columns": {
+      "INSERT": [
+       "created_at",
+       "id",
+       "idempotency_key",
+       "operation",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ],
+      "SELECT": [
+       "created_at",
+       "id",
+       "idempotency_key",
+       "operation",
+       "organization_id",
+       "request_fingerprint",
+       "status"
+      ],
+      "UPDATE": [
+       "status"
+      ]
+     },
+     "table_level": {
+      "INSERT": true,
+      "SELECT": true
+     }
+    },
+    "payment_orders": {
+     "columns": {
+      "INSERT": [
+       "amount_minor_units",
+       "created_at",
+       "currency",
+       "id",
+       "merchant_order_reference",
+       "organization_id",
+       "status"
+      ],
+      "SELECT": [
+       "amount_minor_units",
+       "created_at",
+       "currency",
+       "id",
+       "merchant_order_reference",
+       "organization_id",
+       "status"
+      ],
+      "UPDATE": [
+       "status"
+      ]
+     },
+     "table_level": {
+      "INSERT": true,
+      "SELECT": true
+     }
+    },
+    "payment_reference_registry": {
+     "columns": {
+      "INSERT": [
+       "organization_id",
+       "owner_attempt_id",
+       "provider_code",
+       "provider_payment_id",
+       "state"
+      ],
+      "SELECT": [
+       "claimed_at",
+       "organization_id",
+       "owner_attempt_id",
+       "provider_code",
+       "provider_payment_id",
+       "retired_at",
+       "state"
+      ]
+     },
+     "table_level": {}
+    },
+    "payment_refunds": {
+     "columns": {
+      "INSERT": [
+       "amount_minor_units",
+       "attempt_id",
+       "completed_at",
+       "created_at",
+       "currency",
+       "failure_code",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "provider_code",
+       "provider_refund_id",
+       "reason",
+       "requested_by_key_identifier",
+       "requested_by_user_id",
+       "requested_via",
+       "status"
+      ],
+      "SELECT": [
+       "amount_minor_units",
+       "attempt_id",
+       "completed_at",
+       "created_at",
+       "currency",
+       "failure_code",
+       "id",
+       "idempotency_key",
+       "order_id",
+       "organization_id",
+       "provider_code",
+       "provider_refund_id",
+       "reason",
+       "requested_by_key_identifier",
+       "requested_by_user_id",
+       "requested_via",
+       "status"
+      ],
+      "UPDATE": [
+       "completed_at",
+       "failure_code",
+       "status"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "provider_accounts": {
+     "columns": {
+      "SELECT": [
+       "created_at",
+       "environment",
+       "organization_id",
+       "payment_scenario",
+       "provider_account_ref",
+       "provider_code",
+       "refund_scenario",
+       "status",
+       "suspended_at"
+      ]
+     },
+     "table_level": {}
+    },
+    "provider_event_inbox": {
+     "columns": {
+      "INSERT": [
+       "event_id",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "payload_sha256",
+       "processed_at",
+       "provider_code",
+       "provider_object_id",
+       "received_at",
+       "signed_at",
+       "status"
+      ],
+      "SELECT": [
+       "event_id",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "payload_sha256",
+       "processed_at",
+       "provider_code",
+       "provider_object_id",
+       "received_at",
+       "signed_at",
+       "status"
+      ]
+     },
+     "table_level": {
+      "INSERT": true,
+      "SELECT": true
+     }
+    },
+    "provider_webhook_endpoints": {
+     "columns": {
+      "SELECT": [
+       "created_at",
+       "disabled_at",
+       "endpoint_token_sha256",
+       "id",
+       "organization_id",
+       "provider_account_ref",
+       "provider_code",
+       "status"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "request_throttle_attempts": {
+     "columns": {
+      "INSERT": [
+       "organization_id",
+       "scope",
+       "subject"
+      ],
+      "SELECT": [
+       "occurred_at",
+       "organization_id",
+       "scope",
+       "subject"
+      ]
+     },
+     "table_level": {}
+    },
+    "source_throttle_attempts": {
+     "columns": {
+      "INSERT": [
+       "fingerprint",
+       "scope"
+      ],
+      "SELECT": [
+       "fingerprint",
+       "occurred_at",
+       "scope"
+      ]
+     },
+     "table_level": {}
+    },
+    "user_sessions": {
+     "columns": {
+      "INSERT": [
+       "expires_at",
+       "revoked_at",
+       "token_hash",
+       "user_id"
+      ],
+      "SELECT": [
+       "created_at",
+       "expires_at",
+       "id",
+       "revoked_at",
+       "token_hash",
+       "user_id"
+      ],
+      "UPDATE": [
+       "revoked_at"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    },
+    "users": {
+     "columns": {
+      "INSERT": [
+       "display_name",
+       "email",
+       "email_verified_at",
+       "password_hash"
+      ],
+      "SELECT": [
+       "created_at",
+       "display_name",
+       "email",
+       "email_verified_at",
+       "id",
+       "is_active",
+       "password_hash"
+      ],
+      "UPDATE": [
+       "email_verified_at"
+      ]
+     },
+     "table_level": {
+      "SELECT": true
+     }
+    }
+   }
+  },
+  "payflow_webhook_ingestor": {
+   "database": {
+    "CONNECT": true,
+    "CREATE": false,
+    "TEMPORARY": false
+   },
+   "functions": [],
+   "schema_payflow": {
+    "CREATE": false,
+    "USAGE": true
+   },
+   "sequences": [],
+   "tables": {
+    "payment_audit_events": {
+     "columns": {
+      "INSERT": [
+       "actor_id",
+       "actor_type",
+       "correlation_id",
+       "dedupe_key",
+       "event_metadata",
+       "event_type",
+       "organization_id",
+       "outcome",
+       "subject_id",
+       "subject_type"
+      ]
+     },
+     "table_level": {}
+    },
+    "provider_event_inbox": {
+     "columns": {
+      "INSERT": [
+       "event_id",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "payload_sha256",
+       "provider_code",
+       "provider_object_id",
+       "signed_at",
+       "status"
+      ],
+      "SELECT": [
+       "event_id",
+       "event_type",
+       "id",
+       "occurred_at",
+       "organization_id",
+       "payload_sha256",
+       "provider_code",
+       "provider_object_id"
+      ]
+     },
+     "table_level": {}
+    }
+   }
+  },
+  "payflow_webhook_verifier": {
+   "database": {
+    "CONNECT": true,
+    "CREATE": false,
+    "TEMPORARY": false
+   },
+   "functions": [],
+   "schema_payflow": {
+    "CREATE": false,
+    "USAGE": true
+   },
+   "sequences": [],
+   "tables": {
+    "provider_webhook_credentials": {
+     "columns": {
+      "SELECT": [
+       "aad_sha256",
+       "activated_at",
+       "ciphertext",
+       "created_at",
+       "dek_wrap_algorithm",
+       "endpoint_id",
+       "envelope_version",
+       "id",
+       "kek_key_id",
+       "kek_key_version",
+       "kek_provider",
+       "key_id",
+       "nonce",
+       "organization_id",
+       "retired_at",
+       "revoked_at",
+       "status",
+       "verification_grace_until",
+       "version",
+       "wrapped_dek"
+      ]
+     },
+     "table_level": {}
+    },
+    "provider_webhook_endpoints": {
+     "columns": {
+      "SELECT": [
+       "created_at",
+       "disabled_at",
+       "endpoint_token_sha256",
+       "id",
+       "organization_id",
+       "provider_account_ref",
+       "provider_code",
+       "status"
+      ]
+     },
+     "table_level": {}
+    }
+   }
+  }
+ },
+ "verdict": "FAIL"
+}
