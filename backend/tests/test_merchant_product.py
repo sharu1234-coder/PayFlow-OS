@@ -1665,6 +1665,64 @@ def _every_page():
                 }
             ],
         ),
+        "team": dashboard_pages.team_page(
+            organization_name="Anand & Co",
+            base="/dashboard/abc",
+            can_manage=True,
+            members=[
+                {
+                    "user_id": (
+                        "55555555-5555-5555-5555-555555555555"
+                    ),
+                    "email": "owner@example.com",
+                    "display_name": "",
+                    "is_self": True,
+                    "role": "owner",
+                    "selectable_roles": [],
+                    "revocable": False,
+                },
+                {
+                    "user_id": (
+                        "66666666-6666-6666-6666-666666666666"
+                    ),
+                    "email": "priya@example.com",
+                    "display_name": "Priya Iyer",
+                    "is_self": False,
+                    "role": "developer",
+                    "selectable_roles": [
+                        "admin",
+                        "developer",
+                        "finance",
+                        "viewer",
+                    ],
+                    "revocable": True,
+                },
+            ],
+            pending_invitations=[
+                {
+                    "email": "new.hire@example.com",
+                    "role": "viewer",
+                    "created_at": now,
+                    "expires_at": now,
+                }
+            ],
+            invitable_roles=[
+                "admin",
+                "developer",
+                "finance",
+                "viewer",
+            ],
+            csrf_token="c" * 64,
+        ),
+        "confirm_revoke": dashboard_pages.confirm_revoke_page(
+            organization_name="Anand & Co",
+            base="/dashboard/abc",
+            member_email="priya@example.com",
+            member_id=(
+                "66666666-6666-6666-6666-666666666666"
+            ),
+            csrf_token="c" * 64,
+        ),
         "checkout_created": (
             dashboard_pages.checkout_created_page(
                 organization_name="Anand & Co",
@@ -1722,7 +1780,7 @@ def test_every_page_renders():
 
     rendered = _every_page()
 
-    assert len(rendered) == 14, sorted(rendered)
+    assert len(rendered) == 16, sorted(rendered)
 
     for name, body in rendered.items():
         assert body.startswith("<!doctype html>"), name

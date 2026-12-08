@@ -47,7 +47,52 @@
 #   nearly four.
 #
 # ---------------------------------------------------------------
-# WHAT REMAINS - 99 entries, every one a TEST-HARNESS defect
+# RESOLVED IN PHASE 7G.30 - 23 entries removed, 3 added
+#
+#   Phase 7G.30 (secure team invitations) found a second
+#   production-blocking defect while independently verifying its
+#   own new tests against a real database: three pre-existing
+#   service functions --
+#   app/services/invitation_issuance.py::issue_organization_invitation,
+#   app/services/invitation_acceptance.py::accept_organization_invitation
+#   and
+#   app/services/membership_revocation.py::revoke_organization_member
+#   -- each did `select(Organization)....with_for_update()` to
+#   "lock" the organization row before touching invitations or
+#   memberships. payflow_runtime holds no UPDATE privilege on
+#   `organizations` at all (status is migrator/admin-managed by
+#   design), and PostgreSQL requires UPDATE to take `FOR UPDATE`
+#   on a table regardless of which columns are locked. Every call
+#   unconditionally raised `InsufficientPrivilege` -- not only in
+#   tests, in the real invite/accept/revoke endpoints this phase
+#   is the first to wire to live HTTP routes.
+#
+#   Fixed by reading the organization with a plain `SELECT`
+#   instead: the invitation and membership row locks each
+#   function already takes immediately afterward are what
+#   actually serialize concurrent operations, so nothing about
+#   the real concurrency guarantee changed. 23 baseline entries
+#   that failed only because of this bug -- every one of
+#   test_invitation_issuance.py's and test_membership_revocation.py's
+#   own direct-call tests that did not also need
+#   `organizations.status` seeded -- now pass and are removed
+#   below.
+#
+#   The same verification pass added 3 entries, all CAUSE D: the
+#   phase's own new preview/landing/reinvite tests that need an
+#   already-expired invitation hit the identical structural gap
+#   as test_email_verification.py's expired-token test (payflow_runtime
+#   has no UPDATE on organization_invitations.expires_at or
+#   created_at, and the expiry_after_creation CHECK ties the two
+#   together, so no INSERT can produce an already-expired row
+#   either). Recorded here rather than forced, for the same reason
+#   the existing CAUSE D entries are: the remedy needs the
+#   migrator identity, which a single-uncommitted-transaction
+#   fixture cannot hand a second connection -- an uncommitted row
+#   is invisible outside the connection that holds it.
+#
+# ---------------------------------------------------------------
+# WHAT REMAINS - 79 entries, every one a TEST-HARNESS defect
 #
 #   No application defect is recorded in this file any more.
 #   Every remaining entry is a test that writes or reads state
@@ -58,7 +103,7 @@
 #   and tests/test_login_throttle_privileges_postgres.py now do.
 #
 # ---------------------------------------------------------------
-# CAUSE A - FIXTURES SEEDING ORGANIZATION STATE (34 tests)
+# CAUSE A - FIXTURES SEEDING ORGANIZATION STATE (11 tests)
 #
 #   Fixtures INSERT or UPDATE payflow.organizations columns the
 #   runtime role cannot write. `status` in particular is
@@ -91,7 +136,7 @@
 #   demonstrates for exactly this case. Test-only change.
 #
 # ---------------------------------------------------------------
-# CAUSE D - FIXTURES SEEDING TOKEN AND SESSION STATE (5 tests)
+# CAUSE D - FIXTURES SEEDING TOKEN AND SESSION STATE (8 tests)
 #
 #   Fixtures write payflow.auth_tokens and payflow.user_sessions
 #   columns outside the application's grant.
@@ -113,39 +158,16 @@
 # ---------------------------------------------------------------
 
 
-# --- CAUSE A - fixtures seeding organization state (34) ---
-tests/test_invitation_issuance.py::test_admin_can_invite_viewer
-tests/test_invitation_issuance.py::test_admin_cannot_invite_admin
+# --- CAUSE A - fixtures seeding organization state (11) ---
 tests/test_invitation_issuance.py::test_audit_event_never_contains_raw_secret
-tests/test_invitation_issuance.py::test_cross_merchant_invitation_is_denied
 tests/test_invitation_issuance.py::test_duplicate_pending_invitation_is_rejected
-tests/test_invitation_issuance.py::test_existing_member_cannot_be_invited
 tests/test_invitation_issuance.py::test_expired_pending_invitation_can_be_reissued
-tests/test_invitation_issuance.py::test_owner_can_invite_admin
 tests/test_invitation_issuance.py::test_owner_issues_hashed_email_bound_invitation
-tests/test_invitation_issuance.py::test_revoked_actor_cannot_issue_invitations
-tests/test_invitation_issuance.py::test_revoked_former_member_can_be_invited
 tests/test_invitation_issuance.py::test_suspended_organization_is_denied
-tests/test_invitation_issuance.py::test_unverified_actor_cannot_issue_invitations
-tests/test_invitation_issuance.py::test_viewer_cannot_issue_invitations
 tests/test_membership_management.py::test_suspended_organization_is_hidden
-tests/test_membership_revocation.py::test_admin_can_revoke_viewer
-tests/test_membership_revocation.py::test_admin_cannot_revoke_admin
-tests/test_membership_revocation.py::test_cross_merchant_revocation_is_hidden
-tests/test_membership_revocation.py::test_inactive_target_cannot_be_revoked[invited]
-tests/test_membership_revocation.py::test_inactive_target_cannot_be_revoked[revoked]
-tests/test_membership_revocation.py::test_non_manager_cannot_revoke_members[developer]
-tests/test_membership_revocation.py::test_non_manager_cannot_revoke_members[finance]
-tests/test_membership_revocation.py::test_non_manager_cannot_revoke_members[viewer]
-tests/test_membership_revocation.py::test_outsider_is_not_member_of_own_organization
 tests/test_membership_revocation.py::test_owner_can_revoke_non_owner
-tests/test_membership_revocation.py::test_owner_cannot_revoke_another_owner
-tests/test_membership_revocation.py::test_owner_cannot_revoke_themselves
 tests/test_membership_revocation.py::test_repeated_revocation_is_rejected
-tests/test_membership_revocation.py::test_revoked_actor_cannot_revoke_members
-tests/test_membership_revocation.py::test_revoked_member_loses_access_without_session_expiry
 tests/test_membership_revocation.py::test_suspended_organization_blocks_revocation
-tests/test_membership_revocation.py::test_unknown_member_is_hidden
 tests/test_organization_access.py::test_suspended_organization_is_hidden
 tests/test_organization_rbac.py::test_suspended_organization_cannot_be_accessed
 
@@ -210,8 +232,11 @@ tests/test_security_audit_integrity.py::test_successful_logout_creates_audit_and
 tests/test_security_audit_integrity.py::test_unknown_user_failure_does_not_expose_email
 tests/test_verify_email_api.py::test_replayed_token_is_rejected
 
-# --- CAUSE D - fixtures seeding token and session state (5) ---
+# --- CAUSE D - fixtures seeding token and session state (8) ---
 tests/test_email_verification.py::test_expired_token_cannot_be_used
+tests/test_invitation_acceptance.py::test_preview_of_an_expired_invitation
+tests/test_invitation_pages.py::test_expired_invitation_says_so
+tests/test_invitations_http.py::test_reinviting_after_the_pending_invitation_expired_succeeds
 tests/test_session_lifecycle.py::test_expired_session_is_rejected
 tests/test_verification_resend.py::test_daily_token_limit
 tests/test_verification_resend.py::test_delivery_failure_can_be_retried_after_cooldown

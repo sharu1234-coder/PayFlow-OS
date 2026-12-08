@@ -16,6 +16,7 @@ from app.models import (
 from app.services.invitation_acceptance import (
     InvalidInvitation,
     accept_organization_invitation,
+    preview_invitation,
 )
 from app.services.invitation_issuance import (
     ExistingOrganizationMember,
@@ -196,6 +197,11 @@ def membership(s):
             "role": record.role,
             "status": record.status,
         }
+
+
+def preview(s, token):
+    with new_session(s["connection"]) as db:
+        return preview_invitation(db, token)
 
 
 def audit_count(s):
@@ -556,3 +562,210 @@ def test_expired_old_token_fails_after_reissue(sandbox):
 
     assert result.invitation_id == second.invitation_id
     assert audit_count(sandbox) == 1
+
+
+# ---------------------------------------------------------------
+# preview_invitation -- the read-only lookup behind the landing
+# page an invitation link's GET opens. Never locks, never
+# mutates; see the function's own docstring. These tests pin
+# that it reports the right state without ever being able to
+# change it, and that it agrees with what acceptance itself
+# would decide.
+#
+# They use their own fixture, ``preview_sandbox``, rather than
+# the shared ``sandbox`` above: none of them reference
+# ``unverified`` or ``inactive``, and ``sandbox`` seeding
+# ``User(is_active=False, ...)`` through payflow_runtime is
+# exactly ci/known_failures.txt's CAUSE B -- a pre-existing,
+# documented privilege gap these tests have no need to inherit.
+# ---------------------------------------------------------------
+
+
+@pytest.fixture
+def preview_sandbox():
+    """``sandbox``'s owner, recipient and organization, without
+    the ``unverified``/``inactive`` users no test below ever
+    reads."""
+
+    with engine.connect() as connection:
+        outer = connection.begin()
+
+        try:
+            with new_session(connection) as db:
+                with db.begin():
+                    prefix = uuid.uuid4().hex
+
+                    owner = User(
+                        email=f"owner-{prefix}@example.com",
+                        password_hash="test-only-hash",
+                        display_name="Invitation Owner",
+                        email_verified_at=datetime.now(
+                            timezone.utc
+                        ),
+                    )
+
+                    recipient = User(
+                        email=f"recipient-{prefix}@example.com",
+                        password_hash="test-only-hash",
+                        display_name="Invitation Recipient",
+                        email_verified_at=datetime.now(
+                            timezone.utc
+                        ),
+                    )
+
+                    db.add_all([owner, recipient])
+                    db.flush()
+
+                    organization = Organization(
+                        name="Invitation Acceptance Test",
+                        slug=(
+                            "acceptance-"
+                            + uuid.uuid4().hex[:16]
+                        ),
+                    )
+
+                    db.add(organization)
+                    db.flush()
+
+                    db.add(
+                        OrganizationMembership(
+                            organization_id=organization.id,
+                            user_id=owner.id,
+                            role="owner",
+                            status="active",
+                        )
+                    )
+
+                    values = {
+                        "connection": connection,
+                        "organization_id": organization.id,
+                        "owner_id": owner.id,
+                        "recipient_id": recipient.id,
+                        "recipient_email": recipient.email,
+                    }
+
+            yield values
+
+        finally:
+            if outer.is_active:
+                outer.rollback()
+
+
+def test_preview_of_a_pending_invitation(preview_sandbox):
+    issued = issue(preview_sandbox, role="finance")
+
+    result = preview(preview_sandbox, issued.raw_token)
+
+    assert result is not None
+    assert result.organization_name == (
+        "Invitation Acceptance Test"
+    )
+    assert result.email == preview_sandbox["recipient_email"]
+    assert result.role == "finance"
+    assert result.status == "pending"
+
+
+@pytest.mark.parametrize(
+    "token",
+    [None, "", "short", "x" * 257, 12345],
+)
+def test_preview_of_a_malformed_token_is_none(
+    preview_sandbox, token
+):
+    assert preview(preview_sandbox, token) is None
+
+
+def test_preview_of_an_unknown_token_is_none(preview_sandbox):
+    assert preview(preview_sandbox, "z" * 48) is None
+
+
+def test_preview_of_an_expired_invitation(preview_sandbox):
+    """Not yet provable against the reviewed privilege model.
+
+    payflow_runtime holds INSERT but not UPDATE on
+    organization_invitations.expires_at, and no privilege at all
+    on created_at (server-default only) -- and the
+    expiry_after_creation CHECK constraint ties the two together,
+    so no combination of INSERT values can produce a row that is
+    already expired at creation. Backdating an existing row needs
+    the migrator identity, which this file's single-uncommitted-
+    transaction-per-test fixture cannot hand a second connection:
+    an uncommitted row is invisible outside the connection that
+    holds it. This is ci/known_failures.txt's CAUSE D, the same
+    structural gap as test_email_verification.py's own expired-
+    token test; it is recorded there rather than forced here.
+    """
+
+    issued = issue(preview_sandbox)
+
+    with new_session(preview_sandbox["connection"]) as db:
+        with db.begin():
+            record = db.get(
+                OrganizationInvitation,
+                issued.invitation_id,
+            )
+
+            record.created_at = (
+                datetime.now(timezone.utc)
+                - timedelta(days=10)
+            )
+            record.expires_at = (
+                datetime.now(timezone.utc)
+                - timedelta(days=1)
+            )
+
+    assert preview(
+        preview_sandbox, issued.raw_token
+    ).status == "expired"
+
+
+def test_preview_of_a_revoked_invitation(preview_sandbox):
+    issued = issue(preview_sandbox)
+
+    with new_session(preview_sandbox["connection"]) as db:
+        with db.begin():
+            db.get(
+                OrganizationInvitation,
+                issued.invitation_id,
+            ).revoked_at = datetime.now(timezone.utc)
+
+    assert preview(
+        preview_sandbox, issued.raw_token
+    ).status == "revoked"
+
+
+def test_preview_of_an_accepted_invitation(preview_sandbox):
+    issued = issue(preview_sandbox)
+    accept(preview_sandbox, issued.raw_token)
+
+    result = preview(preview_sandbox, issued.raw_token)
+
+    assert result.status == "accepted"
+    # Still reports who it was for -- an accepted invitation's
+    # own page must be able to say what was joined, not just that
+    # it no longer works.
+    assert result.email == preview_sandbox["recipient_email"]
+
+
+def test_preview_never_locks_or_consumes_the_invitation(
+    preview_sandbox,
+):
+    """The property the docstring promises, proven two ways."""
+
+    issued = issue(preview_sandbox)
+
+    # Calling it repeatedly changes nothing.
+    for _ in range(3):
+        assert preview(
+            preview_sandbox, issued.raw_token
+        ).status == "pending"
+
+    assert get_invitation(
+        preview_sandbox, issued.invitation_id
+    )["accepted_at"] is None
+
+    # And acceptance still succeeds afterwards -- a preview that
+    # had taken a row lock reachable from the same connection
+    # pool would make this hang or fail instead.
+    result = accept(preview_sandbox, issued.raw_token)
+    assert result.user_id == preview_sandbox["recipient_id"]

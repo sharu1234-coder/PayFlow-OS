@@ -25,14 +25,15 @@ def revoke_organization_member(
     actor_user_id: uuid.UUID,
     target_user_id: uuid.UUID,
 ) -> None:
-    # Lock the organization to serialize revocation operations.
+    # A plain read, not a lock: payflow_runtime holds no UPDATE
+    # privilege on organizations at all, so a row lock here could
+    # never be granted. The membership rows locked below are what
+    # actually serialize concurrent revocation operations.
     organization = db.scalar(
-        select(Organization)
-        .where(
+        select(Organization).where(
             Organization.id == organization_id,
             Organization.status == "active",
         )
-        .with_for_update()
     )
 
     if organization is None:

@@ -68,14 +68,17 @@ __all__ = [
     "NAV",
     "ORDER_FILTERS",
     "REASON_WORDS",
+    "ROLE_WORDS",
     "activity_page",
     "api_keys_page",
     "checkout_created_page",
+    "confirm_revoke_page",
     "issued_key_page",
     "order_page",
     "organization_picker_page",
     "payments_page",
     "refunds_page",
+    "team_page",
     "webhooks_page",
 ]
 
@@ -95,7 +98,28 @@ NAV = (
     ("API keys", "api-keys"),
     ("Webhooks", "webhooks"),
     ("Activity", "activity"),
+    ("Team", "team"),
 )
+
+# The roles an invitation or a role change may ever name. Never
+# "owner": ownership has no second grant, only the one membership
+# `merchant_registration.register_merchant_account` creates.
+TEAM_ROLES = ("admin", "developer", "finance", "viewer")
+
+# What each role can do, in one sentence, derived from
+# `app.services.organization_rbac.ROLE_PERMISSIONS`. Shown beside
+# the invite form so a choice is informed rather than a guess at
+# what a label like "finance" implies.
+ROLE_WORDS = {
+    "admin": "Everything except billing.",
+    "developer": (
+        "API keys and payment data. Cannot manage the team."
+    ),
+    "finance": (
+        "Payments, refunds and billing. Cannot manage the team."
+    ),
+    "viewer": "Read-only access to payments and reports.",
+}
 
 # The filters the payments table offers, as (label, value). The
 # empty value means no filter.
@@ -1865,3 +1889,264 @@ ACTOR_WORDS = {
     "system": "PayFlow",
     "anonymous": "A payer on a checkout link",
 }
+
+
+# ---------------------------------------------------------------
+# Team.
+# ---------------------------------------------------------------
+
+
+def _member_row(member, *, base: str, csrf_token: str) -> Markup:
+    identity = html(
+        "<strong>{email}</strong>{you}{name}",
+        email=member["email"],
+        you=(
+            Markup(' <span class="field__hint">(you)</span>')
+            if member["is_self"]
+            else Markup("")
+        ),
+        name=(
+            html(
+                '<br><span class="field__hint">{}</span>',
+                member["display_name"],
+            )
+            if member["display_name"]
+            else Markup("")
+        ),
+    )
+
+    if member["selectable_roles"]:
+        role_cell = html(
+            '<form class="row-form" method="post" '
+            'action="{base}/team/{uid}/role">'
+            "{csrf}"
+            '<select name="role" aria-label="Role for {email}">'
+            "{options}"
+            "</select>"
+            '<button class="button button--quiet '
+            'button--inline" type="submit">Update</button>'
+            "</form>",
+            base=base,
+            uid=member["user_id"],
+            email=member["email"],
+            csrf=_csrf(csrf_token),
+            options=join([
+                html(
+                    '<option value="{value}"{selected}>{label}'
+                    "</option>",
+                    value=role,
+                    selected=(
+                        Markup(" selected")
+                        if role == member["role"]
+                        else Markup("")
+                    ),
+                    label=role.capitalize(),
+                )
+                for role in member["selectable_roles"]
+            ]),
+        )
+    else:
+        role_cell = html("{}", member["role"].capitalize())
+
+    if member["revocable"]:
+        actions = html(
+            '<a class="button button--quiet button--inline" '
+            'href="{base}/team/{uid}/revoke">Revoke</a>',
+            base=base,
+            uid=member["user_id"],
+        )
+    else:
+        actions = Markup("—")
+
+    return html(
+        "<tr><td>{identity}</td><td>{role}</td>"
+        "<td>{actions}</td></tr>",
+        identity=identity,
+        role=role_cell,
+        actions=actions,
+    )
+
+
+def _pending_invitation_row(invitation) -> Markup:
+    return html(
+        "<tr><td>{email}</td><td>{role}</td>"
+        "<td>{invited}</td><td>{expires}</td></tr>",
+        email=invitation["email"],
+        role=invitation["role"].capitalize(),
+        invited=_moment(invitation["created_at"]),
+        expires=_moment(invitation["expires_at"]),
+    )
+
+
+def team_page(
+    *,
+    organization_name: str,
+    base: str,
+    can_manage: bool,
+    members,
+    pending_invitations,
+    invitable_roles,
+    csrf_token: str,
+    notice: str = "",
+    notice_tone: str = "",
+) -> Markup:
+    """Who can act for this organization, and who has been asked to.
+
+    Role changes and revocation call the same
+    ``change_member_role``/``revoke_organization_member`` services
+    the JSON API under ``/api/v1/organizations`` already uses, so
+    there is one authorization decision, reached twice from two
+    front doors, never two decisions that could disagree.
+
+    ``can_manage`` gates the invite form and every per-row control.
+    It is advisory, like every other dashboard permission check in
+    this package: the services re-authorize independently, so a
+    role revoked between render and submission is still refused
+    there, not merely hidden here.
+    """
+
+    if members:
+        member_table = html(
+            '<div class="scroller"><table>'
+            "<thead><tr><th>Member</th><th>Role</th>"
+            "<th>Actions</th></tr></thead>"
+            "<tbody>{rows}</tbody></table></div>",
+            rows=join([
+                _member_row(
+                    member, base=base, csrf_token=csrf_token
+                )
+                for member in members
+            ]),
+        )
+    else:
+        member_table = _empty(
+            "No team members yet",
+            "You are the only member of this organization.",
+        )
+
+    if pending_invitations:
+        pending_table = html(
+            '<div class="scroller"><table>'
+            "<caption>An invitation expires 7 days after it is "
+            "sent.</caption>"
+            "<thead><tr><th>Email</th><th>Role</th>"
+            "<th>Invited</th><th>Expires</th></tr></thead>"
+            "<tbody>{rows}</tbody></table></div>",
+            rows=join([
+                _pending_invitation_row(invitation)
+                for invitation in pending_invitations
+            ]),
+        )
+    else:
+        pending_table = _empty(
+            "No pending invitations",
+            "Invite a teammate below. They will be able to "
+            "accept once they sign in with the invited address.",
+        )
+
+    if can_manage:
+        invite_form = html(
+            '<form class="stack" method="post" '
+            'action="{base}/team/invite">'
+            "{csrf}"
+            "<fieldset>"
+            "<legend>Invite a teammate</legend>"
+            '<p class="field">'
+            '<label class="field__label" for="email">Email'
+            "</label>"
+            '<input id="email" name="email" type="email" '
+            'maxlength="320" autocomplete="off" required>'
+            "</p>"
+            '<div class="field">'
+            '<span class="field__label">Role</span>'
+            '<select name="role" aria-label="Role to invite">'
+            "{role_options}"
+            "</select>"
+            "</div>"
+            '<p class="row-actions">'
+            '<button class="button button--inline" '
+            'type="submit">Send invitation</button></p>'
+            "</fieldset>"
+            "</form>",
+            base=base,
+            csrf=_csrf(csrf_token),
+            role_options=join([
+                html(
+                    '<option value="{value}">{label} -- {hint}'
+                    "</option>",
+                    value=role,
+                    label=role.capitalize(),
+                    hint=ROLE_WORDS.get(role, ""),
+                )
+                for role in invitable_roles
+            ]),
+        )
+    else:
+        invite_form = Markup("")
+
+    body = join([
+        _notice(notice, tone=notice_tone),
+        html('<h2 class="main__title">Members</h2>'),
+        member_table,
+        html('<h2 class="main__title">Pending invitations</h2>')
+        if can_manage
+        else Markup(""),
+        pending_table if can_manage else Markup(""),
+        invite_form,
+    ])
+
+    return _shell(
+        title="Team",
+        organization_name=organization_name,
+        base=base,
+        current="team",
+        heading="Team",
+        body=body,
+    )
+
+
+def confirm_revoke_page(
+    *,
+    organization_name: str,
+    base: str,
+    member_email: str,
+    member_id: str,
+    csrf_token: str,
+) -> Markup:
+    """One question, asked plainly, before access is withdrawn.
+
+    A GET that only asks; the ``POST`` this form submits is the
+    only request that actually revokes anything. See
+    ``app.api.dashboard.confirm_revoke_team_member_view``.
+    """
+
+    body = html(
+        '<div class="stamp stamp--refused">'
+        '<p class="stamp__headline">Revoke {email}&#39;s access?'
+        "</p>"
+        '<p class="stamp__detail">They will immediately lose '
+        "access to this organization's dashboard and API. This "
+        "can be undone later by sending a new invitation.</p>"
+        "</div>"
+        '<form class="row-actions" method="post" '
+        'action="{base}/team/{uid}/revoke">'
+        "{csrf}"
+        '<button class="button" type="submit">Revoke access'
+        "</button>"
+        '<a class="button button--quiet" href="{base}/team">'
+        "Cancel</a>"
+        "</form>",
+        email=member_email,
+        base=base,
+        uid=member_id,
+        csrf=_csrf(csrf_token),
+    )
+
+    return _shell(
+        title="Revoke access",
+        organization_name=organization_name,
+        base=base,
+        current="team",
+        heading="Revoke access",
+        body=body,
+    )

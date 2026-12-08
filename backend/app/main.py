@@ -5,6 +5,7 @@ from app.api.session import router as session_router
 from app.api.organizations import router as organizations_router
 from app.api.membership_management import router as membership_management_router
 from app.api.membership_revocation import router as membership_revocation_router
+from app.api.invitations import router as invitations_router
 from app.api.health import router as health_router
 from app.api.payment_orders import router as payment_orders_router
 from app.api.payment_attempts_sandbox import router as sandbox_attempts_router
@@ -15,6 +16,7 @@ from app.api.dashboard import (
     dashboard_authentication_redirect,
     router as dashboard_router,
 )
+from app.api.invitation_pages import router as invitation_pages_router
 from app.api.merchant_api import router as merchant_api_router
 from app.api.merchant_credentials import (
     router as merchant_credentials_router,
@@ -46,6 +48,13 @@ def create_app() -> FastAPI:
     api.include_router(organizations_router)
     api.include_router(membership_management_router)
     api.include_router(membership_revocation_router)
+
+    # Phase 7G.30. Issuance, listing and acceptance of
+    # organization invitations -- a different capability from the
+    # dashboard's own "is payments sandboxed" gate, exactly as
+    # membership_management_router and membership_revocation_router
+    # already are, so this router is unconditional too.
+    api.include_router(invitations_router)
 
     settings = app_config.get_settings()
     if (
@@ -87,6 +96,14 @@ def create_app() -> FastAPI:
             DashboardAuthenticationRequired,
             dashboard_authentication_redirect,
         )
+
+        # Phase 7G.30. The screen an invitation email's link
+        # opens. Mounted here, not beside auth_pages_router: its
+        # POST handler raises DashboardAuthenticationRequired
+        # through require_dashboard_user when no session is
+        # present, and that exception only has a registered
+        # handler inside this block.
+        api.include_router(invitation_pages_router)
 
     # Merchant API-key management and the server-to-server API.
     #

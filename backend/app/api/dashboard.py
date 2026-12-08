@@ -21,6 +21,11 @@ development environment and the sandbox flag are both set.
     POST /dashboard/{organization_id}/api-keys/{credential_id}/revoke
     GET  /dashboard/{organization_id}/webhooks
     GET  /dashboard/{organization_id}/activity
+    GET  /dashboard/{organization_id}/team
+    POST /dashboard/{organization_id}/team/invite
+    POST /dashboard/{organization_id}/team/{member_id}/role
+    GET  /dashboard/{organization_id}/team/{member_id}/revoke
+    POST /dashboard/{organization_id}/team/{member_id}/revoke
 
 The journey these make, in order
 ================================
@@ -65,6 +70,7 @@ result, not a silent double charge.
 
 from __future__ import annotations
 
+import logging
 import re
 import secrets
 import uuid
@@ -90,7 +96,11 @@ from app.credentials.api_key_policy import API_GRANTABLE_SCOPES
 from app.core import metrics
 from app.core.config import get_settings
 from app.core.origin_guard import safe_redirect_path
-from app.models import User
+from app.models import (
+    OrganizationInvitation,
+    OrganizationMembership,
+    User,
+)
 from app.models.identity import MerchantProfile, Organization
 from app.models.payments import PaymentOrder
 from app.payments.contracts import (
@@ -116,6 +126,24 @@ from app.services.checkout_sessions import (
     database_now,
     list_checkout_sessions,
 )
+from app.services.email_delivery import (
+    InvitationEmailSender,
+    get_invitation_sender,
+)
+from app.services.invitation_issuance import (
+    ExistingOrganizationMember,
+    ExistingPendingInvitation,
+    InvalidInvitationEmail,
+    InvalidInvitationRole,
+    issue_organization_invitation,
+)
+from app.services.membership_management import (
+    TeamMemberUnavailable,
+    change_member_role,
+)
+from app.services.membership_revocation import (
+    revoke_organization_member,
+)
 from app.services.merchant_api_credentials import (
     CredentialServiceError,
     issue_credential,
@@ -135,7 +163,11 @@ from app.services.organization_access import (
     get_accessible_organization,
     list_accessible_organizations,
 )
-from app.services.organization_rbac import permissions_for_role
+from app.services.organization_rbac import (
+    OrganizationUnavailable,
+    PermissionDenied,
+    permissions_for_role,
+)
 from app.services.payment_audit import (
     PaymentAuditAccessDenied,
     list_events,
@@ -397,6 +429,117 @@ def _can_request_refunds(
     role = role.value if hasattr(role, "value") else str(role)
 
     return REFUND_PERMISSION in permissions_for_role(role)
+
+
+def _actor_role(
+    db: Session,
+    user: User,
+    organization_id: uuid.UUID,
+) -> str | None:
+    """The caller's own role in this organization, or ``None``.
+
+    Same resolution as `_can_request_refunds` above, generalized
+    to any permission the team pages need to check rather than one
+    fixed permission.
+    """
+
+    access = get_accessible_organization(
+        db, user.id, organization_id
+    )
+
+    if access is None:
+        return None
+
+    role = access[1]
+
+    return role.value if hasattr(role, "value") else str(role)
+
+
+def _invitable_roles(actor_role: str) -> list[str]:
+    """Roles this actor's role may offer on the invite form.
+
+    Advisory only, mirroring
+    ``invitation_issuance.issue_organization_invitation``'s own
+    rule that an admin cannot issue an admin invitation: never
+    "owner" -- there is no second grant of it -- and never "admin"
+    for an admin actor.
+    """
+
+    if actor_role == "owner":
+        return list(pages.TEAM_ROLES)
+
+    if actor_role == "admin":
+        return [
+            role for role in pages.TEAM_ROLES if role != "admin"
+        ]
+
+    return []
+
+
+def _team_row_roles(
+    *,
+    can_manage: bool,
+    actor_role: str,
+    actor_id: uuid.UUID,
+    target_role: str,
+    target_id: uuid.UUID,
+) -> list[str]:
+    """Roles a role-change control on this row may offer.
+
+    An empty list means no control is shown for this member.
+    Mirrors ``membership_management.change_member_role``'s own
+    invariants: no control on an owner row, none on the actor's
+    own row (self-escalation and self-demotion are both refused
+    there), and an admin actor may neither touch nor become
+    another admin.
+    """
+
+    if (
+        not can_manage
+        or target_id == actor_id
+        or target_role == "owner"
+    ):
+        return []
+
+    if actor_role == "admin" and target_role == "admin":
+        return []
+
+    options = [
+        role for role in pages.TEAM_ROLES if role != "owner"
+    ]
+
+    if actor_role == "admin":
+        options = [role for role in options if role != "admin"]
+
+    return options
+
+
+def _team_row_revocable(
+    *,
+    can_manage: bool,
+    actor_role: str,
+    actor_id: uuid.UUID,
+    target_role: str,
+    target_id: uuid.UUID,
+) -> bool:
+    """Whether a Revoke control is offered on this row.
+
+    Mirrors ``membership_revocation.revoke_organization_member``'s
+    own invariants: an owner can never be revoked here, nobody can
+    revoke themselves, and an admin cannot revoke another admin.
+    """
+
+    if (
+        not can_manage
+        or target_id == actor_id
+        or target_role == "owner"
+    ):
+        return False
+
+    if actor_role == "admin" and target_role == "admin":
+        return False
+
+    return True
 
 
 async def read_form(request: Request) -> dict[str, list[str]]:
@@ -2564,3 +2707,664 @@ def activity_view(
             ],
         )
     )
+
+
+# ---------------------------------------------------------------
+# Team.
+#
+# Phase 7G.30. Every mutation below calls the exact service the
+# JSON API under ``/api/v1/organizations`` already uses
+# (``change_member_role``, ``revoke_organization_member``,
+# ``issue_organization_invitation``) -- one authorization decision,
+# reached from two front doors, never two decisions that could
+# disagree. ``_team_row_roles``/``_team_row_revocable`` below are
+# advisory, like `_can_request_refunds`: they decide what a control
+# looks like, never whether an action succeeds. The services
+# re-authorize every invariant independently.
+# ---------------------------------------------------------------
+
+
+def _render_team(
+    db: Session,
+    *,
+    user: User,
+    organization_id: uuid.UUID,
+    name: str,
+    session_token: str | None,
+    notice: str = "",
+    notice_tone: str = "",
+    code: int = 200,
+) -> Response:
+    """Build the Team page, or refuse with a 403.
+
+    Shared by the plain ``GET`` and every mutation's failure path,
+    so a business-rule refusal is shown beside the same table a
+    successful visit would have rendered -- not a blank one, the
+    way `_again` above deliberately renders for payments. A pending
+    invitation list is exactly what a "that invitation already
+    exists" message needs beside it to make sense.
+    """
+
+    role = _actor_role(db, user, organization_id)
+
+    # Team information is restricted to owners and admins, same as
+    # `app.api.organizations.list_organization_members`.
+    if role is None or "members.read" not in permissions_for_role(
+        role
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions",
+        )
+
+    can_manage = "members.manage" in permissions_for_role(role)
+
+    member_rows = db.execute(
+        select(
+            User.id,
+            User.email,
+            User.display_name,
+            OrganizationMembership.role,
+        )
+        .join(
+            OrganizationMembership,
+            OrganizationMembership.user_id == User.id,
+        )
+        .where(
+            OrganizationMembership.organization_id
+            == organization_id,
+            OrganizationMembership.status == "active",
+        )
+        .order_by(User.email)
+    ).all()
+
+    pending_rows = (
+        db.execute(
+            select(OrganizationInvitation)
+            .where(
+                OrganizationInvitation.organization_id
+                == organization_id,
+                OrganizationInvitation.accepted_at.is_(None),
+                OrganizationInvitation.revoked_at.is_(None),
+            )
+            .order_by(OrganizationInvitation.created_at.desc())
+        )
+        .scalars()
+        .all()
+        if can_manage
+        else ()
+    )
+
+    members = [
+        {
+            "user_id": str(row.id),
+            "email": row.email,
+            "display_name": row.display_name,
+            "role": row.role,
+            "is_self": row.id == user.id,
+            "selectable_roles": _team_row_roles(
+                can_manage=can_manage,
+                actor_role=role,
+                actor_id=user.id,
+                target_role=row.role,
+                target_id=row.id,
+            ),
+            "revocable": _team_row_revocable(
+                can_manage=can_manage,
+                actor_role=role,
+                actor_id=user.id,
+                target_role=row.role,
+                target_id=row.id,
+            ),
+        }
+        for row in member_rows
+    ]
+
+    return _html(
+        pages.team_page(
+            organization_name=name,
+            base=_base(organization_id),
+            can_manage=can_manage,
+            members=members,
+            pending_invitations=[
+                {
+                    "invitation_id": str(invitation.id),
+                    "email": invitation.email,
+                    "role": invitation.role,
+                    "created_at": invitation.created_at,
+                    "expires_at": invitation.expires_at,
+                }
+                for invitation in pending_rows
+            ],
+            invitable_roles=(
+                _invitable_roles(role) if can_manage else []
+            ),
+            csrf_token=(
+                csrf_token_for_session(session_token)
+                if session_token
+                else ""
+            ),
+            notice=notice,
+            notice_tone=notice_tone,
+        ),
+        code=code,
+    )
+
+
+@router.get(
+    "/{organization_id}/team",
+    response_class=HTMLResponse,
+)
+def team_view(
+    organization_id: uuid.UUID,
+    user: User = Depends(require_dashboard_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """Who can act for this organization, and who has been asked
+    to.
+    """
+
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+
+    try:
+        _guard_session_read(
+            db, organization_id=organization_id, user=user
+        )
+
+    except RequestRateLimited as limited:
+        db.rollback()
+
+        return _throttled(limited)
+
+    except RequestThrottleUnavailable:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    try:
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+        )
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    finally:
+        db.rollback()
+
+
+@router.post(
+    "/{organization_id}/team/invite",
+    response_class=HTMLResponse,
+)
+def invite_member_view(
+    organization_id: uuid.UUID,
+    form: dict = Depends(read_form),
+    user: User = Depends(require_dashboard_user),
+    db: Session = Depends(get_db),
+    sender: InvitationEmailSender | None = Depends(
+        get_invitation_sender
+    ),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """Issue an invitation, then show the pending list again.
+
+    Redirects on success, like every other creation in this
+    module: the new row in the pending-invitations table is the
+    confirmation. Every refusal instead re-renders the Team page
+    with a plain explanation, the same contract `create_refund_view`
+    gives a refund refusal.
+    """
+
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+
+    if not _csrf_ok(session_token, form):
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "That form had expired. Check the values and "
+                "submit again."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    email = _one(form, "email")
+    role = _one(form, "role")
+
+    try:
+        issued = issue_organization_invitation(
+            db,
+            organization_id=organization_id,
+            invited_by_user_id=user.id,
+            email=email,
+            role=role,
+        )
+
+        db.commit()
+
+    except OrganizationUnavailable:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        ) from None
+
+    except PermissionDenied:
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "You don't have permission to invite that role."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_403_FORBIDDEN,
+        )
+
+    except (InvalidInvitationEmail, InvalidInvitationRole):
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice="Enter a valid email address and role.",
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except ExistingOrganizationMember:
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice="That person is already a member.",
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except ExistingPendingInvitation:
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "An invitation is already pending for that "
+                "email."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    if sender is not None:
+        try:
+            sender.send_invitation(
+                issued.email,
+                issued.raw_token,
+                organization_name=name,
+                inviter_email=user.email,
+                role=issued.role,
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Invitation email delivery failed: %s",
+                type(exc).__name__,
+            )
+
+    return _redirect(f"{_base(organization_id)}/team")
+
+
+@router.post(
+    "/{organization_id}/team/{member_id}/role",
+    response_class=HTMLResponse,
+)
+def change_team_role_view(
+    organization_id: uuid.UUID,
+    member_id: uuid.UUID,
+    form: dict = Depends(read_form),
+    user: User = Depends(require_dashboard_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+
+    if not _csrf_ok(session_token, form):
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "That form had expired. Check the values and "
+                "submit again."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    new_role = _one(form, "role")
+
+    try:
+        change_member_role(
+            db,
+            organization_id=organization_id,
+            actor_user_id=user.id,
+            target_user_id=member_id,
+            new_role=new_role,
+        )
+
+        db.commit()
+
+    except ValueError:
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice="Choose a valid role.",
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except OrganizationUnavailable:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        ) from None
+
+    except TeamMemberUnavailable:
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice="That member could not be found.",
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except PermissionDenied:
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice="You don't have permission to do that.",
+            notice_tone="refused",
+            code=status.HTTP_403_FORBIDDEN,
+        )
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return _redirect(f"{_base(organization_id)}/team")
+
+
+@router.get(
+    "/{organization_id}/team/{member_id}/revoke",
+    response_class=HTMLResponse,
+)
+def confirm_revoke_team_member_view(
+    organization_id: uuid.UUID,
+    member_id: uuid.UUID,
+    user: User = Depends(require_dashboard_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """Ask once, plainly, before anything is revoked.
+
+    A ``GET`` that changes nothing: it renders a confirmation page
+    naming exactly who would lose access, and only that page's own
+    form -- a ``POST`` -- can actually do it.
+    """
+
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+    role = _actor_role(db, user, organization_id)
+
+    if role is None or "members.manage" not in permissions_for_role(
+        role
+    ):
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions",
+        )
+
+    try:
+        target = db.execute(
+            select(User.email, OrganizationMembership.role)
+            .join(
+                OrganizationMembership,
+                OrganizationMembership.user_id == User.id,
+            )
+            .where(
+                OrganizationMembership.organization_id
+                == organization_id,
+                OrganizationMembership.status == "active",
+                User.id == member_id,
+            )
+        ).one_or_none()
+
+    finally:
+        db.rollback()
+
+    if target is None or not _team_row_revocable(
+        can_manage=True,
+        actor_role=role,
+        actor_id=user.id,
+        target_role=target.role,
+        target_id=member_id,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        )
+
+    return _html(
+        pages.confirm_revoke_page(
+            organization_name=name,
+            base=_base(organization_id),
+            member_email=target.email,
+            member_id=str(member_id),
+            csrf_token=(
+                csrf_token_for_session(session_token)
+                if session_token
+                else ""
+            ),
+        )
+    )
+
+
+@router.post(
+    "/{organization_id}/team/{member_id}/revoke",
+    response_class=HTMLResponse,
+)
+def revoke_team_member_view(
+    organization_id: uuid.UUID,
+    member_id: uuid.UUID,
+    form: dict = Depends(read_form),
+    user: User = Depends(require_dashboard_user),
+    db: Session = Depends(get_db),
+    session_token: str | None = Cookie(
+        default=None,
+        alias="payflow_session",
+    ),
+) -> Response:
+    """Withdraw a member's access, then return to the list.
+
+    Redirects rather than rendering: there is nothing new to show,
+    and the member's row vanishing from the table is the
+    confirmation.
+    """
+
+    _require_enabled()
+
+    name = _organization(db, user, organization_id)
+
+    if not _csrf_ok(session_token, form):
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice=(
+                "That form had expired. Check the values and "
+                "submit again."
+            ),
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    try:
+        revoke_organization_member(
+            db,
+            organization_id=organization_id,
+            actor_user_id=user.id,
+            target_user_id=member_id,
+        )
+
+        db.commit()
+
+    except OrganizationUnavailable:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Not found",
+        ) from None
+
+    except TeamMemberUnavailable:
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice="That member could not be found.",
+            notice_tone="refused",
+            code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    except PermissionDenied:
+        db.rollback()
+
+        return _render_team(
+            db,
+            user=user,
+            organization_id=organization_id,
+            name=name,
+            session_token=session_token,
+            notice="You don't have permission to do that.",
+            notice_tone="refused",
+            code=status.HTTP_403_FORBIDDEN,
+        )
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The dashboard is temporarily unavailable",
+        ) from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return _redirect(f"{_base(organization_id)}/team")

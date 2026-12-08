@@ -851,6 +851,17 @@ legend { padding: 0 var(--step); font-size: 0.9375rem;
   margin: calc(var(--step) * 3) 0 0;
 }
 
+/* A compact control that lives inside a table cell: the team
+   page's per-row role change. Unlike `.row-actions`, carries no
+   top margin -- a table cell already sits inside its row's own
+   padding. */
+.row-form {
+  display: flex;
+  gap: calc(var(--step) * 0.5);
+  align-items: center;
+  flex-wrap: wrap;
+}
+
 /* One orchestrated moment: the pending stamp breathes, because
    it is the only thing on the page that is still changing. It
    stops entirely when a person has asked for less motion. */

@@ -1127,6 +1127,12 @@ def test_the_application_mounts_exactly_the_approved_routers():
         "dashboard_router",
         "merchant_credentials_router",
         "merchant_api_router",
+        # Phase 7G.30. Secure team invitations: the JSON API is
+        # mounted unconditionally, the HTML landing/accept pages
+        # only where dashboard_router's own exception handler for
+        # require_dashboard_user is registered.
+        "invitations_router",
+        "invitation_pages_router",
     }, sorted(mounted)
 
 
