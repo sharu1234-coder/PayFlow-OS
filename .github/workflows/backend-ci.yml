@@ -257,6 +257,10 @@ jobs:
 
       - name: Apply migrations
         working-directory: backend
+        env:
+          APP_ENV: development
+          CSRF_SECRET: ci-only-csrf-secret-000000000000000000000000
+          LOGIN_THROTTLE_SECRET: ci-only-throttle-secret-1111111111111111
         run: |
           python -m alembic upgrade head | tee "${RUNNER_TEMP}/alembic-upgrade.log"
           python -m alembic current | tee -a "${RUNNER_TEMP}/alembic-upgrade.log"
@@ -271,6 +275,10 @@ jobs:
             ci-artifacts/privilege-matrix.json
 
       - name: Downgrade, re-upgrade and compare the matrix
+        env:
+          APP_ENV: development
+          CSRF_SECRET: ci-only-csrf-secret-000000000000000000000000
+          LOGIN_THROTTLE_SECRET: ci-only-throttle-secret-1111111111111111
         run: |
           cd backend
           python -m alembic downgrade -1 | tee "${RUNNER_TEMP}/alembic-cycle.log"
