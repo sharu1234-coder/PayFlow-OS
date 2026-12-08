@@ -105,6 +105,18 @@ class SandboxPaymentProvider:
             tuple[UUID, str], _StoredRefund
         ] = {}
 
+    @property
+    def scenarios(self) -> tuple[SandboxScenario, SandboxScenario]:
+        """The fixed behaviour this instance was built with.
+
+        Exposed so a resolver that caches simulators per tenant
+        can tell whether a cached one still matches the
+        operator's stored configuration, instead of silently
+        serving behaviour an operator has since changed.
+        """
+
+        return (self._payment_scenario, self._refund_scenario)
+
     def create_payment(
         self,
         command: CreatePaymentCommand,

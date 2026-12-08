@@ -34,10 +34,14 @@ from app.payments.attempt_idempotency import (
     fingerprint_create_attempt_intent,
 )
 from app.payments.contracts import Money, PaymentState
+from app.core.tenant_context import require_tenant
 from app.services.organization_access import (
     get_accessible_organization,
 )
 from app.services.organization_rbac import permissions_for_role
+from app.services.payment_initiation import (
+    initiation_in_progress,
+)
 from app.services.payment_attempts import (
     SANDBOX_PROVIDER_CODE,
     CreatedSandboxPaymentAttempt,
@@ -288,6 +292,14 @@ def create_sandbox_payment_attempt_idempotent(
         order_id=intent.order_id,
     )
 
+    # See the equivalent guard in payment_order_idempotency for
+    # the measurement behind this. The claim below is the first
+    # statement that touches the idempotency table, and an
+    # unbound claim is refused rather than absorbed, so a missing
+    # context cannot be read as "no existing attempt". The guard
+    # keeps that true if the order of statements ever changes.
+    require_tenant(db)
+
     fingerprint = fingerprint_create_attempt_intent(intent)
 
     # PostgreSQL's unique-key arbitration ensures that a
@@ -320,6 +332,23 @@ def create_sandbox_payment_attempt_idempotent(
             intent=intent,
             fingerprint=fingerprint,
             order=order,
+        )
+
+    # A provider-backed initiation for this order may already
+    # have committed its intent to call the provider (Phase
+    # 7G.15). Creating a provider-less attempt in that window
+    # would consume the order's single live-attempt slot and
+    # leave a real provider payment with nowhere to be
+    # recorded. The order lock above serialises the two paths;
+    # this is the question that lock exists to let us ask.
+    if initiation_in_progress(
+        db,
+        organization_id=intent.organization_id,
+        order_id=intent.order_id,
+        excluding_key=intent.idempotency_key,
+    ):
+        raise AttemptIdempotencyKeyConflict(
+            "Another initiation for this order is in progress"
         )
 
     created = create_sandbox_payment_attempt(

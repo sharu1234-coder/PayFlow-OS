@@ -29,6 +29,8 @@ from uuid import UUID
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from app.core.tenant_context import require_tenant
+
 from app.core.config import get_settings
 from app.models.payments import PaymentAttempt, PaymentOrder
 from app.models.webhooks import VerifiedProviderEvent
@@ -153,6 +155,20 @@ def inspect_local_payment_reference(
 
     Even a local_attempt_state of SUCCEEDED never means an
     external provider confirmed settlement.
+
+    Phase 7G.13: requires a bound tenant context.
+
+    This is a lookup whose answer is "found" or "not found", and
+    `payment_attempts` is now under a row-level security policy.
+    A caller with no context bound would get "not found" for
+    every tenant -- silently, and in the payment state machine,
+    where a wrong "unlinked" answer is worse than an error.
+
+    So this function refuses rather than answering. It does not
+    bind a context of its own: binding belongs to the
+    authorization step, and this path has none, which is exactly
+    why whoever activates the dormant quarantine worker has to
+    establish one deliberately.
     """
 
     if not _valid_uuid(organization_id):
@@ -163,6 +179,7 @@ def inspect_local_payment_reference(
 
     _valid_environment()
     _validate_db(db)
+    require_tenant(db)
 
     db.execute(
         text("SELECT pg_advisory_xact_lock(:lock_key)"),

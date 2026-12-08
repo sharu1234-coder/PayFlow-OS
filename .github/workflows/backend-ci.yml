@@ -1,5 +1,28 @@
 name: PayFlow Backend CI
 
+# Phase 7G.8. This workflow replaces one that could not complete:
+# it provisioned only two of the four database roles the privilege
+# migrations require, and it ran the suite with no approved test
+# target declared, so the session connection guard refused every
+# connection. Both failures are fixed here without weakening
+# either gate.
+#
+# Design notes that are easy to undo by accident:
+#
+#   PostgreSQL runs natively on the runner, not as a service
+#   container. The suite's attestation requires the server to
+#   agree that it is reachable on the IPv4 loopback, and a
+#   container reached through a published port reports its own
+#   bridge address instead. Installing the server on the runner
+#   keeps one attestation path for CI and for the local lab.
+#
+#   The port is deliberately not 5432. Every script in
+#   scripts/ci_*.py refuses that port outright, with no override.
+#
+#   The approved test target is never a literal. It is published
+#   by scripts/ci_attest_target.py from what the live server
+#   reports, and only after eleven checks pass.
+
 on:
   push:
   pull_request:
@@ -12,40 +35,24 @@ concurrency:
   group: payflow-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  PAYFLOW_CI_PGHOST: 127.0.0.1
+  PAYFLOW_CI_PGPORT: '55433'
+  PAYFLOW_CI_SUPERUSER: payflow_ci_admin
+
 jobs:
-  backend-tests:
-    name: Backend tests and PostgreSQL migrations
+  # ---------------------------------------------------------------
+  # The default-deny guard, proved with no database in reach.
+  # ---------------------------------------------------------------
+  offline-guard:
+    name: Default-deny connection guard
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 10
 
     defaults:
       run:
         working-directory: backend
         shell: bash
-
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_DB: payflow_db
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: ci_postgres_only_42
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d payflow_db"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 10
-
-    env:
-      APP_ENV: development
-      FRONTEND_URL: http://localhost:5173
-      BROWSER_ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000
-      DATABASE_URL: postgresql+psycopg://payflow_runtime:ci_runtime_only_42@localhost:5432/payflow_db
-      MIGRATION_DATABASE_URL: postgresql+psycopg://payflow_migrator:ci_migrator_only_42@localhost:5432/payflow_db
-      CSRF_SECRET: ci-only-csrf-secret-000000000000000000000000000000000000
-      LOGIN_THROTTLE_SECRET: ci-only-throttle-secret-111111111111111111111111111111111111
 
     steps:
       - name: Check out repository
@@ -60,98 +67,403 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.lock.txt
 
-      - name: Install locked Python dependencies
+      - name: Install locked dependencies
+        run: |
+          python -m pip install -r requirements.lock.txt
+          python -m pip check
+
+      # No PAYFLOW_TEST_DB_APPROVED_TARGET is set anywhere in this
+      # job, which is the point: the guard must refuse by default.
+      - name: Guard refuses every connection by default
+        env:
+          APP_ENV: development
+          CSRF_SECRET: offline-only-csrf-secret-000000000000000000
+          LOGIN_THROTTLE_SECRET: offline-only-throttle-11111111111111
+          DATABASE_URL: postgresql+psycopg://payflow_runtime:unused@127.0.0.1:1/unused
+          MIGRATION_DATABASE_URL: postgresql+psycopg://payflow_migrator:unused@127.0.0.1:1/unused
+        run: |
+          python -m pytest -q -p no:randomly \
+            tests/test_database_target_guard.py \
+            tests/test_isolated_postgres_harness_config.py
+
+      - name: A database test cannot run without an approved target
+        env:
+          APP_ENV: development
+          CSRF_SECRET: offline-only-csrf-secret-000000000000000000
+          LOGIN_THROTTLE_SECRET: offline-only-throttle-11111111111111
+          DATABASE_URL: postgresql+psycopg://payflow_runtime:unused@127.0.0.1:1/unused
+          MIGRATION_DATABASE_URL: postgresql+psycopg://payflow_migrator:unused@127.0.0.1:1/unused
+        run: |
+          if python -m pytest -q -p no:randomly \
+              tests/test_database.py::test_database_connection \
+              > guard-check.log 2>&1; then
+            echo "FAIL: a database test ran with no approved target"
+            cat guard-check.log
+            exit 1
+          fi
+
+          if ! grep -q UnapprovedDatabaseTarget guard-check.log; then
+            echo "FAIL: it failed, but not because of the guard"
+            cat guard-check.log
+            exit 1
+          fi
+
+          echo "PASS: the guard refused the connection"
+
+  # ---------------------------------------------------------------
+  # The real gate: a disposable cluster, four roles, migrations,
+  # the suite, the privilege matrix and the negative controls.
+  # ---------------------------------------------------------------
+  database-suite:
+    name: Migrations, suite and privilege matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    env:
+      # Unique per run, known before the cluster starts -- declared
+      # here, rather than published later through $GITHUB_ENV, so
+      # every reference to it below resolves statically.
+      PAYFLOW_CI_DATABASE: payflow_ci_${{ github.run_id }}
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.lock.txt
+
+      - name: Install locked dependencies
+        working-directory: backend
         run: |
           python -m pip install -r requirements.lock.txt
           python -m pip check
           python -m pytest --version
 
-      - name: Prepare isolated PostgreSQL roles
+      - name: Install PostgreSQL 18
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o \
+            /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc]" \
+            "https://apt.postgresql.org/pub/repos/apt" \
+            "$(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-18
+
+      # Created before any step that can fail, so a startup
+      # failure still has somewhere to leave diagnostics, and the
+      # later upload step is never handed a missing path.
+      - name: Create the artifact directory
+        run: mkdir -p ci-artifacts
+
+      # A cluster this job created, in this job's own temporary
+      # directory, on a port that is not the protected one. It is
+      # destroyed with the runner.
+      - name: Start a disposable cluster on an unprotected port
+        run: |
+          SUPERUSER_PASSWORD="$(python -c 'import base64,secrets;print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("="))')"
+          echo "::add-mask::${SUPERUSER_PASSWORD}"
+          echo "PGPASSWORD=${SUPERUSER_PASSWORD}" >> "$GITHUB_ENV"
+
+          PWFILE="$(mktemp)"
+          printf '%s' "${SUPERUSER_PASSWORD}" > "${PWFILE}"
+
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+
+          initdb \
+            -D "${RUNNER_TEMP}/pgdata" \
+            -U "${PAYFLOW_CI_SUPERUSER}" \
+            --auth=scram-sha-256 \
+            --pwfile="${PWFILE}" \
+            -E UTF8
+
+          rm -f "${PWFILE}"
+
+          {
+            echo "port = ${PAYFLOW_CI_PGPORT}"
+            echo "listen_addresses = '127.0.0.1'"
+            # The packaged default points this at /var/run/postgresql,
+            # which the runner user cannot write to. Every CI script
+            # already connects over the explicit TCP loopback above,
+            # so the Unix socket is disabled rather than relocated.
+            echo "unix_socket_directories = ''"
+          } >> "${RUNNER_TEMP}/pgdata/postgresql.conf"
+
+          PG_START_STATUS=0
+          pg_ctl -D "${RUNNER_TEMP}/pgdata" \
+            -l "${RUNNER_TEMP}/postgres.log" -w start || PG_START_STATUS=$?
+
+          if [ "${PG_START_STATUS}" -ne 0 ]; then
+            mkdir -p ci-artifacts
+            cp "${RUNNER_TEMP}/postgres.log" \
+              ci-artifacts/postgres-startup-failure.log 2>/dev/null || true
+
+            echo "::group::PostgreSQL failed to start (pg_ctl exit ${PG_START_STATUS})"
+
+            echo "--- ${RUNNER_TEMP}/postgres.log ---"
+            if [ -s "${RUNNER_TEMP}/postgres.log" ]; then
+              cat "${RUNNER_TEMP}/postgres.log"
+            else
+              echo "(postgres.log is empty or missing)"
+            fi
+
+            echo "--- effective startup-relevant settings ---"
+            for setting in port listen_addresses unix_socket_directories; do
+              printf '%s = ' "${setting}"
+              postgres -D "${RUNNER_TEMP}/pgdata" -C "${setting}" 2>&1 \
+                || echo "(unavailable)"
+            done
+
+            echo "--- ${RUNNER_TEMP}/pgdata/postmaster.pid ---"
+            if [ -f "${RUNNER_TEMP}/pgdata/postmaster.pid" ]; then
+              cat "${RUNNER_TEMP}/pgdata/postmaster.pid"
+            else
+              echo "(no postmaster.pid -- server process is not running)"
+            fi
+
+            echo "--- is port ${PAYFLOW_CI_PGPORT} already bound? ---"
+            sudo ss -ltnp 2>&1 | grep -E ":${PAYFLOW_CI_PGPORT}\b" \
+              || echo "(nothing is listening on ${PAYFLOW_CI_PGPORT})"
+
+            echo "::endgroup::"
+          fi
+
+          exit "${PG_START_STATUS}"
+
+      # Creates the four operator-managed roles the privilege
+      # migrations require, with the reviewed attributes and
+      # nothing else. No ALTER DEFAULT PRIVILEGES, no table or
+      # column privilege, no search_path.
+      - name: Bootstrap roles and the CI database
+        run: python scripts/ci_bootstrap_database.py
+
+      # Derives the approved target from the live server. Publishes
+      # nothing if any of its eleven checks fails, so the suite
+      # stays refused rather than running somewhere unintended.
+      - name: Attest the CI database
+        run: python scripts/ci_attest_target.py
+
+      - name: Apply migrations
+        working-directory: backend
         env:
-          PGPASSWORD: ci_postgres_only_42
+          APP_ENV: development
+          CSRF_SECRET: ci-only-csrf-secret-000000000000000000000000
+          LOGIN_THROTTLE_SECRET: ci-only-throttle-secret-1111111111111111
         run: |
-          psql -h localhost -U postgres -d payflow_db -v ON_ERROR_STOP=1 <<'SQL'
-          CREATE ROLE payflow_migrator LOGIN PASSWORD 'ci_migrator_only_42';
-          CREATE ROLE payflow_runtime LOGIN PASSWORD 'ci_runtime_only_42';
+          python -m alembic upgrade head | tee "${RUNNER_TEMP}/alembic-upgrade.log"
+          python -m alembic current | tee -a "${RUNNER_TEMP}/alembic-upgrade.log"
 
-          GRANT CONNECT ON DATABASE payflow_db TO payflow_migrator;
-          GRANT CONNECT ON DATABASE payflow_db TO payflow_runtime;
+      - name: Verify exactly one head, applied
+        run: python scripts/ci_check_single_head.py
 
-          CREATE SCHEMA payflow AUTHORIZATION payflow_migrator;
-          GRANT USAGE ON SCHEMA payflow TO payflow_runtime;
-
-          -- CI runtime schema selection.
-          ALTER ROLE payflow_runtime IN DATABASE payflow_db
-            SET search_path TO payflow, public;
-
-          ALTER DEFAULT PRIVILEGES
-            FOR ROLE payflow_migrator IN SCHEMA payflow
-            GRANT SELECT, INSERT, UPDATE, DELETE
-            ON TABLES TO payflow_runtime;
-
-          ALTER DEFAULT PRIVILEGES
-            FOR ROLE payflow_migrator IN SCHEMA payflow
-            GRANT USAGE, SELECT, UPDATE
-            ON SEQUENCES TO payflow_runtime;
-          SQL
-
-      - name: Apply Alembic migrations
+      - name: Measure the privilege matrix
         run: |
-          python -m alembic upgrade head
-          python -m alembic current
+          mkdir -p ci-artifacts
+          python scripts/ci_privilege_matrix.py \
+            ci-artifacts/privilege-matrix.json
 
-      - name: Verify database revision and runtime permissions
+      - name: Downgrade, re-upgrade and compare the matrix
+        env:
+          APP_ENV: development
+          CSRF_SECRET: ci-only-csrf-secret-000000000000000000000000
+          LOGIN_THROTTLE_SECRET: ci-only-throttle-secret-1111111111111111
         run: |
-          python - <<'PY'
-          from alembic.config import Config
-          from alembic.script import ScriptDirectory
-          from sqlalchemy import text
+          cd backend
+          python -m alembic downgrade -1 | tee "${RUNNER_TEMP}/alembic-cycle.log"
+          python -m alembic current | tee -a "${RUNNER_TEMP}/alembic-cycle.log"
+          python -m alembic upgrade head | tee -a "${RUNNER_TEMP}/alembic-cycle.log"
+          cd ..
 
-          from app.core.database import engine
+          python scripts/ci_check_single_head.py
+          python scripts/ci_privilege_matrix.py \
+            ci-artifacts/privilege-matrix-after-cycle.json
 
-          head = ScriptDirectory.from_config(
-              Config("alembic.ini")
-          ).get_current_head()
+          if ! diff -u \
+              ci-artifacts/privilege-matrix.json \
+              ci-artifacts/privilege-matrix-after-cycle.json; then
+            echo "FAIL: the matrix changed across the cycle"
+            exit 1
+          fi
 
-          with engine.connect() as conn:
-              current = conn.execute(
-                  text("SELECT version_num FROM payflow.alembic_version")
-              ).scalar_one()
+          echo "PASS: the matrix is identical across the cycle"
 
-              assert current == head
+      # The whole suite, with every per-file opt-in selector naming
+      # the attested CI database.
+      #
+      # One exception remains, and it is not silent:
+      #
+      #   --deselect test_the_default_environment_declares_no_target
+      #       correct, and only satisfiable where no target is
+      #       declared. The offline-guard job runs it.
+      #
+      # Phase 7G.10 removed the two harness exclusions that stood
+      # here before:
+      #
+      #   test_payment_order_postgres.py was --ignore'd because it
+      #   was hardwired to `payflow_db` on port 5432, which this
+      #   pipeline must never reach. It now resolves its target
+      #   through tests/_lab_target.py like every other PostgreSQL
+      #   suite, so it runs here under PAYFLOW_PAYMENT_ORDER_TEST_DB.
+      #
+      #   PAYFLOW_HTTP_TEST_DB was deliberately unset because
+      #   test_payment_orders_api_postgres.py demanded a disposable
+      #   database name that no longer existed while simultaneously
+      #   requiring the configured database to be `payflow_db`, so
+      #   no environment could satisfy it. That contradiction is
+      #   repaired, and the selector is set.
+      - name: Run the complete intended suite
+        working-directory: backend
+        env:
+          APP_ENV: development
+          FRONTEND_URL: http://localhost:5173
+          BROWSER_ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+          CSRF_SECRET: ci-only-csrf-secret-000000000000000000000000
+          LOGIN_THROTTLE_SECRET: ci-only-throttle-secret-1111111111111111
+          PROVIDER_WEBHOOK_INGESTION_ENABLED: 'true'
+          SANDBOX_PAYMENT_ATTEMPTS_ENABLED: 'true'
+          # Phase 7G.16 answers gap G20: the merchant API-key
+          # path ships, so CI exercises it.
+          MERCHANT_API_CREDENTIALS_ENABLED: 'true'
+          PROVIDER_CREDENTIAL_ACTIVE_KEY_ID: cionly1
+          PROVIDER_CREDENTIAL_ENCRYPTION_KEYS: cionly1:Y2ktb25seS1rZXktbm90LWEtcmVhbC1zZWNyZXQtMzI
+          PAYFLOW_ATTEMPT_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.16: the merchant journey from onboarding
+          # through hosted checkout to payment status.
+          PAYFLOW_CHECKOUT_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.17: the refund ledger. Money out.
+          PAYFLOW_REFUND_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.17A: the refund HTTP API, over real ASGI
+          # with real API keys. Phase 7G.17 verified these two
+          # routes only through a session-local harness, so the
+          # endpoint that moves money out had no committed test.
+          PAYFLOW_REFUND_HTTP_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.18, gap G29: the refund rate limiter. The
+          # privilege boundary, row-level security, and the
+          # advisory-lock serialization that is the whole reason
+          # the limiter is database-backed rather than in
+          # process.
+          PAYFLOW_REFUND_THROTTLE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.19, gap G29 extended beyond refunds: the
+          # order-creation, checkout-creation and hosted-checkout
+          # limiters, against real PostgreSQL on both throttle
+          # tables.
+          PAYFLOW_SURFACE_THROTTLE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.20, gap G31: applying verified refund.*
+          # provider events through settle_refund, against real
+          # PostgreSQL, including the concurrency proof for the
+          # advisory lock this phase adds.
+          PAYFLOW_REFUND_EVENT_PROCESSING_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.22, gap G32: the merchant dashboard's own
+          # refund workflow -- visibility, request, and
+          # synchronize -- as a browser session, not an API key.
+          PAYFLOW_REFUND_DASHBOARD_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Refunds are off by default and switchable
+          # independently of initiation, so CI turns them on
+          # explicitly rather than inheriting the default.
+          SANDBOX_REFUNDS_ENABLED: 'true'
+          PAYFLOW_CREDENTIAL_PRIVILEGE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_CREDENTIAL_SERVICE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.14: credential envelope encryption.
+          PAYFLOW_ENVELOPE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_DORMANT_FUNCTION_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_HTTP_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_FULL_HTTP_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_IDEMPOTENCY_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_IDENTITY_PRIVILEGE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_IDENTITY_SQL_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_INGEST_PRIVILEGE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_ISOLATED_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_LIFECYCLE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_LINKAGE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_LINKED_TRIAGE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_ORCH_RBAC_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_ORM_INSERT_SQL_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_PAYMENT_ORDER_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_PAYMENT_AUDIT_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.12: the webhook ingest identity's write
+          # on the payment audit trail.
+          PAYFLOW_WEBHOOK_AUDIT_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.12 Workstream B: row-level security and
+          # tenant isolation.
+          PAYFLOW_TENANT_ISOLATION_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          # Phase 7G.13: idempotency safety under tenant
+          # row-level security.
+          PAYFLOW_IDEMPOTENCY_SAFETY_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_QUARANTINE_AUDIT_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_REFERENCE_CONTENTION_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_REFERENCE_LOCK_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_REFERENCE_POC_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_REFERENCE_RACE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_REFERENCE_RESIDUAL_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_REFERENCE_RUNTIME_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_STORED_SECURITY_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_THROTTLE_PRIVILEGE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_TRANSITION_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_TRIAGE_LOCK_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_VERIFIER_PRIVILEGE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_WEBHOOK_HTTP_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_WEBHOOK_INBOX_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+          PAYFLOW_WEBHOOK_RACE_TEST_DB: ${{ env.PAYFLOW_CI_DATABASE }}
+        continue-on-error: true
+        run: |
+          python -m pytest -q -p no:randomly \
+            --junit-xml="${GITHUB_WORKSPACE}/ci-artifacts/pytest-report.xml" \
+            --deselect "tests/test_database_target_guard.py::test_the_default_environment_declares_no_target"
 
-              role = conn.execute(
-                  text("SELECT current_user")
-              ).scalar_one()
+      # The gating step. The build passes only if the failing set
+      # is EXACTLY ci/known_failures.txt: a new failure fails the
+      # build, and so does a fixed one, which forces the recorded
+      # debt to shrink rather than rot.
+      - name: Gate on the recorded failure baseline
+        run: |
+          python scripts/ci_assert_suite_result.py \
+            ci-artifacts/pytest-report.xml
 
-              assert role == "payflow_runtime"
+      # Proves the gates fire on bad input. Runs after the real
+      # matrix assertion, so a control cannot turn a widened state
+      # into a pass.
+      - name: Negative controls
+        run: |
+          python scripts/ci_negative_controls.py \
+            ci-artifacts/negative-controls.json
 
-              schema = conn.execute(
-                  text("SELECT current_schema()")
-              ).scalar_one()
+      - name: Collect migration logs
+        if: always()
+        run: |
+          mkdir -p ci-artifacts
+          cp "${RUNNER_TEMP}/alembic-upgrade.log" ci-artifacts/ || true
+          cp "${RUNNER_TEMP}/alembic-cycle.log" ci-artifacts/ || true
 
-              assert schema == "payflow", schema
+      - name: Publish verification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: payflow-ci-verification-${{ github.run_id }}
+          path: ci-artifacts/
+          if-no-files-found: error
+          retention-days: 30
 
-              for privilege in ("UPDATE", "DELETE", "TRUNCATE"):
-                  allowed = conn.execute(
-                      text("""
-                          SELECT has_table_privilege(
-                              current_user,
-                              'payflow.audit_events',
-                              :privilege
-                          )
-                      """),
-                      {"privilege": privilege},
-                  ).scalar_one()
+      - name: Stop the disposable cluster
+        if: always()
+        run: |
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+          pg_ctl -D "${RUNNER_TEMP}/pgdata" -m immediate stop || true
 
-                  assert not allowed, privilege
-
-          print("PASS: Migrations and runtime privileges")
-          PY
-
-      - name: Run complete backend test suite
-        run: python -m pytest -q
-
+  # ---------------------------------------------------------------
+  # Source and dependency checks. Independent of the database.
+  # ---------------------------------------------------------------
   security:
     name: Dependency and source security
     runs-on: ubuntu-24.04

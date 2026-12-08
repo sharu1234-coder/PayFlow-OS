@@ -97,7 +97,7 @@ def issue_organization_invitation(
     - The caller owns commit/rollback.
     - No email is delivered here.
     - Never expose raw_token through a public API.
-    - Acceptance must also lock the organization first.
+    - Acceptance reads the organization the same way.
     """
 
     if role not in INVITABLE_ROLES:
@@ -107,15 +107,18 @@ def issue_organization_invitation(
 
     now = datetime.now(timezone.utc)
 
-    # Serialize invitation issuance within an organization.
-    # Later invitation acceptance must use the same lock order.
+    # A plain read, not a lock: payflow_runtime holds no UPDATE
+    # privilege on organizations at all (status is managed outside
+    # the application by design), so a row lock here could never
+    # be granted. The invitation row locked below is what actually
+    # serializes concurrent issuance for the same organization and
+    # email; the partial unique index backs that up at the database
+    # level regardless.
     organization = db.scalar(
-        select(Organization)
-        .where(
+        select(Organization).where(
             Organization.id == organization_id,
             Organization.status == "active",
         )
-        .with_for_update()
     )
 
     if organization is None:

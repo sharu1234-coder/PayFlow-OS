@@ -34,6 +34,16 @@ class AcceptedInvitation:
     role: str
 
 
+@dataclass(frozen=True)
+class InvitationPreview:
+    organization_name: str
+    email: str
+    role: str
+    # One of "pending", "expired", "revoked", "accepted".
+    status: str
+    expires_at: datetime
+
+
 def invitation_digest(raw_token: str) -> str:
     if (
         not isinstance(raw_token, str)
@@ -43,6 +53,61 @@ def invitation_digest(raw_token: str) -> str:
         raise InvalidInvitation()
 
     return hash_secure_token(raw_token)
+
+
+def preview_invitation(
+    db: Session, raw_token: str
+) -> InvitationPreview | None:
+    """Look up an invitation by its token without consuming it.
+
+    Read-only: takes no lock and changes no row. This exists only
+    to render the landing page an invitation link's GET request
+    opens, so a merchant sees who invited them and whether the
+    link still works before anything is decided. It is never
+    consulted to decide whether acceptance should succeed --
+    ``accept_organization_invitation`` re-reads and locks the same
+    row independently, and is the only function that may mutate
+    it. Returns ``None`` for a malformed or unknown token, exactly
+    as that function's own validation would reject it.
+    """
+
+    try:
+        digest = invitation_digest(raw_token)
+    except InvalidInvitation:
+        return None
+
+    row = db.execute(
+        select(OrganizationInvitation, Organization.name)
+        .join(
+            Organization,
+            Organization.id
+            == OrganizationInvitation.organization_id,
+        )
+        .where(OrganizationInvitation.token_hash == digest)
+    ).one_or_none()
+
+    if row is None:
+        return None
+
+    invitation, organization_name = row
+    now = datetime.now(timezone.utc)
+
+    if invitation.revoked_at is not None:
+        status = "revoked"
+    elif invitation.accepted_at is not None:
+        status = "accepted"
+    elif invitation.expires_at <= now:
+        status = "expired"
+    else:
+        status = "pending"
+
+    return InvitationPreview(
+        organization_name=organization_name,
+        email=invitation.email,
+        role=invitation.role,
+        status=status,
+        expires_at=invitation.expires_at,
+    )
 
 
 def accept_organization_invitation(
@@ -56,10 +121,13 @@ def accept_organization_invitation(
 
     The caller MUST commit or roll back.
 
+    The organization is read, not locked: payflow_runtime has no
+    UPDATE privilege on it, so a lock could never be granted.
+    Serialization comes from the lock order below.
+
     Lock order:
-      1. Organization
-      2. Invitation
-      3. Relevant organization memberships
+      1. Invitation
+      2. Relevant organization memberships
 
     No email is sent. No API endpoint is exposed.
     """
@@ -78,15 +146,19 @@ def accept_organization_invitation(
     if organization_id is None:
         raise InvalidInvitation()
 
-    # Invitation issuance uses the same organization lock.
-    # This serializes conflicting operations on its invitations.
+    # A plain read, not a lock: payflow_runtime holds no UPDATE
+    # privilege on organizations at all (status is managed outside
+    # the application by design), so a row lock here can never be
+    # granted and would always raise InsufficientPrivilege. The
+    # invitation row locked immediately below, and the membership
+    # row locked further down, are what actually serialize
+    # concurrent operations -- organization suspension is not a
+    # concurrent write this request path can race against.
     organization = db.scalar(
-        select(Organization)
-        .where(
+        select(Organization).where(
             Organization.id == organization_id,
             Organization.status == "active",
         )
-        .with_for_update()
     )
 
     if organization is None:

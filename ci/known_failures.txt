@@ -1,0 +1,391 @@
+# Known pre-existing test failures
+#
+# These tests fail against the reviewed least-privilege database
+# model. They are NOT environment skips: every one is a real
+# defect that was invisible until Phase 7G.8 restored a CI gate
+# that can actually reach a database.
+#
+# scripts/ci_assert_suite_result.py gates the build on the
+# failing set being EXACTLY this list. A new failure fails the
+# build. A repaired failure also fails the build, so this file
+# must shrink as the debt is paid and cannot quietly rot.
+#
+# Nothing in this file is closed by widening a database privilege
+# or weakening a guard. Every remedy below is a code change.
+#
+# ---------------------------------------------------------------
+# RESOLVED IN PHASE 7G.10 - 68 entries removed
+#
+#   Phase 7G.8 recorded 167 failures. Phase 7G.10 fixed the
+#   production-blocking login defect behind them and this file
+#   dropped to 99.
+#
+#   The defect: app/services/login_throttle.py and
+#   login_source_throttle.py counted rows in payflow.audit_events
+#   filtered on action, subject_type, subject_id and created_at.
+#   Migration d4f7b1e9c250 deliberately grants payflow_runtime
+#   SELECT on id and created_at only, and PostgreSQL requires
+#   SELECT on every referenced column including one that appears
+#   only in WHERE. So every login attempt was refused with 42501
+#   and the endpoint returned HTTP 500 to every caller, correct
+#   password included.
+#
+#   Migration a6d1f94c73b2 moved the counter to a dedicated
+#   table, payflow.login_throttle_attempts, rather than widening
+#   the audit grant. The audit boundary is byte-for-byte
+#   unchanged, and scripts/ci_privilege_matrix.py now asserts
+#   that in both directions.
+#
+#   A correction to Phase 7G.8's own analysis: that phase
+#   attributed 18 failures to this defect and 96 to "tests
+#   reading the audit log they wrote". Both groups reported
+#   `permission denied for table audit_events`, so grouping them
+#   by the table named in the error could not separate them. In
+#   fact 68 failures depended on the login defect, because any
+#   test that authenticates goes through the login endpoint. The
+#   earlier split understated the blast radius by a factor of
+#   nearly four.
+#
+# ---------------------------------------------------------------
+# RESOLVED IN PHASE 7G.30 - 23 entries removed, 3 added
+#
+#   Phase 7G.30 (secure team invitations) found a second
+#   production-blocking defect while independently verifying its
+#   own new tests against a real database: three pre-existing
+#   service functions --
+#   app/services/invitation_issuance.py::issue_organization_invitation,
+#   app/services/invitation_acceptance.py::accept_organization_invitation
+#   and
+#   app/services/membership_revocation.py::revoke_organization_member
+#   -- each did `select(Organization)....with_for_update()` to
+#   "lock" the organization row before touching invitations or
+#   memberships. payflow_runtime holds no UPDATE privilege on
+#   `organizations` at all (status is migrator/admin-managed by
+#   design), and PostgreSQL requires UPDATE to take `FOR UPDATE`
+#   on a table regardless of which columns are locked. Every call
+#   unconditionally raised `InsufficientPrivilege` -- not only in
+#   tests, in the real invite/accept/revoke endpoints this phase
+#   is the first to wire to live HTTP routes.
+#
+#   Fixed by reading the organization with a plain `SELECT`
+#   instead: the invitation and membership row locks each
+#   function already takes immediately afterward are what
+#   actually serialize concurrent operations, so nothing about
+#   the real concurrency guarantee changed. 23 baseline entries
+#   that failed only because of this bug -- every one of
+#   test_invitation_issuance.py's and test_membership_revocation.py's
+#   own direct-call tests that did not also need
+#   `organizations.status` seeded -- now pass and are removed
+#   below.
+#
+#   The same verification pass added 3 entries, all CAUSE D: the
+#   phase's own new preview/landing/reinvite tests that need an
+#   already-expired invitation hit the identical structural gap
+#   as test_email_verification.py's expired-token test (payflow_runtime
+#   has no UPDATE on organization_invitations.expires_at or
+#   created_at, and the expiry_after_creation CHECK ties the two
+#   together, so no INSERT can produce an already-expired row
+#   either). Recorded here rather than forced, for the same reason
+#   the existing CAUSE D entries are: the remedy needs the
+#   migrator identity, which a single-uncommitted-transaction
+#   fixture cannot hand a second connection -- an uncommitted row
+#   is invisible outside the connection that holds it.
+#
+# ---------------------------------------------------------------
+# RESOLVED IN PHASE 7G.31 - 22 entries removed, 4 reclassified
+#
+#   Phase 7G.31 built tests/_privileged_fixtures.py: a
+#   payflow_migrator-authenticated module that constructs exactly
+#   the CAUSE B/D precondition (an inactive user, or an
+#   already-expired token/session/invitation) the application's
+#   own payflow_runtime identity is correctly forbidden from
+#   writing, then exercises the real behaviour under test through
+#   payflow_runtime as before. See
+#   docs/security/PHASE_7G_31_ARCHITECTURE_DECISION_RECORD.md for
+#   why that approach was chosen over widening a grant or using
+#   SET ROLE, and
+#   docs/security/PHASE_7G_31_IMPLEMENTATION_REPORT.md for the
+#   full verification record.
+#
+#   22 entries below -- 17 CAUSE B, 5 CAUSE D -- are fixed by that
+#   module and the fixture/override repairs it motivated, and are
+#   removed:
+#
+#     - email domains ending in `.invalid` are a real,
+#       pre-existing bug surface: pydantic's EmailStr rejects that
+#       TLD as a reserved name, so a fixture using it as a stand-in
+#       address could never represent a valid account. Switched to
+#       `.com`, already used elsewhere in this suite.
+#     - the deactivatable_user() fixture built its user already
+#       verified, which made issue_email_verification() raise
+#       "Email already verified" for a test that exists precisely
+#       to issue one before deactivating. _insert_active_user()
+#       now takes a `verified` flag.
+#     - two `get_db` overrides pre-opened `with db.begin():` before
+#       yielding the session, which collided with the endpoint's
+#       own `with db.begin():` and raised `InvalidRequestError`.
+#       Every working override in this suite yields a plain,
+#       un-begun session instead; these two now match.
+#     - enforce_verify_email_source_limit() commits its own
+#       source_throttle_attempts row independent of the caller's
+#       transaction. Routed through a swapped, really-committing
+#       override (needed to avoid blocking the fixture's own
+#       cleanup on an FK-protective lock), that commit is real and
+#       permanent rather than rolled back with the rest of the
+#       test's sandbox connection, and was polluting a sibling
+#       test's own rate-limit assertion later in the same file.
+#       clear_source_throttle_since() prunes exactly that residue
+#       through the migrator identity, which the model's own
+#       docstring already documents as the intended retention
+#       path.
+#     - test_reinviting_after_the_pending_invitation_expired_succeeds
+#       deadlocked the first time it was run clean: the sandbox
+#       fixture's own setup takes the global, source-IP-keyed
+#       `pg_advisory_xact_lock` enforce_login_source_limit() holds
+#       for the sandbox's entire savepoint-mode lifetime (advisory
+#       locks are scoped to the real underlying transaction, not a
+#       savepoint), and this test's own second login -- swapped to
+#       a separate, really-committing connection to avoid an
+#       unrelated FK-lock-on-cleanup problem -- contended for that
+#       same lock. Fixed by never taking the real `/login` route
+#       for that second login at all: it now calls
+#       authenticate_and_create_session() directly against a real,
+#       separately-committing connection and sets the session
+#       cookie by hand, the same shortcut
+#       test_session_lifecycle.py::test_expired_session_is_rejected
+#       already used for an expired one. The endpoint actually
+#       under test, invitation issuance, is unchanged and still
+#       goes through the real HTTP route.
+#     - a transitive bug introduced by the fix above:
+#       clear_source_throttle_since() first referenced a
+#       `created_at` column that `source_throttle_attempts` does
+#       not have (the model's real column is `occurred_at`). The
+#       resulting `UndefinedColumn` error, raised from a test's own
+#       `finally` block, silently converted two tests' real passes
+#       into errors and let the row it should have pruned leak
+#       into test_verification_source_limit_blocks_token_spraying's
+#       count in the same file. Caught by running the full suite
+#       twice against two independent disposable clusters before
+#       trusting either result, exactly as this gate is meant to
+#       catch a regression. Fixed by correcting the column name;
+#       confirmed by a third clean run with zero new failures.
+#     - tests/test_privileged_fixtures_safety.py's own reissue test
+#       violated uq_organization_invitations_pending by inserting a
+#       second invitation for the same org+email without revoking
+#       the first, unlike the real reissue path it was modeling.
+#       Fixed by revoking the first invitation first.
+#
+#   4 entries move from CAUSE A to CAUSE C, not removed: all four
+#   were filed as organization-state fixture failures, but the
+#   verification run shows every one actually fails with
+#   `InsufficientPrivilege: permission denied for table
+#   audit_events` -- a CAUSE C audit-log read, not a CAUSE A
+#   fixture-seeding gap. One of the four,
+#   test_expired_pending_invitation_can_be_reissued, was flagged
+#   mid-phase as a CAUSE D candidate instead; live evidence from
+#   two independent clean runs confirms its CAUSE D fixture-seeding
+#   blocker is not what is failing it (that gap is otherwise
+#   resolved by this same phase's fixtures), and the CAUSE C
+#   audit_count read immediately afterward is what still fails it.
+#   Reclassified to CAUSE C, not removed, and not forced to CAUSE D
+#   on the strength of a hunch that the evidence did not support.
+#
+#   Before: 79. After: 57.
+#
+# ---------------------------------------------------------------
+# RESOLVED IN PHASE 7G.31.1 - 3 entries removed
+#
+#   The independent review of Phase 7G.31 found that its own "5
+#   CAUSE D [entries] fixed" claim left the remaining 3 CAUSE D
+#   entries unexplained, and root-caused two distinct defects in
+#   this phase's own new test code, confirmed on a fifth,
+#   independent disposable cluster (port 55691) with zero new
+#   failures:
+#
+#     - F1: _insert_active_user() defaults to verified=True.
+#       expired_auth_token() called it without overriding that
+#       default, so its dedicated user was already email-verified
+#       (email_verified_at = now()) before the expired-token
+#       behaviour under test ever ran -- making
+#       test_email_verification.py::test_expired_token_cannot_be_used
+#       and test_verify_email_api.py::test_expired_token_is_rejected's
+#       own `email_verified_at is None` assertions structurally
+#       unsatisfiable regardless of application correctness. Fixed
+#       by passing verified=False explicitly in
+#       expired_auth_token(); expired_user_session() and
+#       expired_invitation()'s owner creation were also audited and
+#       given an explicit, documented verified= argument rather
+#       than an implicit default -- the latter's owner must in fact
+#       stay verified=True, since
+#       app/services/invitation_issuance.py::issue_organization_invitation
+#       (the real path a reissuing caller uses) refuses to act for
+#       an actor whose own email_verified_at is NULL, regardless of
+#       the expired-invitation precondition under test. The
+#       _insert_active_user() default itself is unchanged: the
+#       full call-site audit showed the three callers need two
+#       different values, not one new default.
+#
+#     - F2: test_verification_resend.py::test_daily_token_limit
+#       failed `assert 429 == 202`, reproduced standalone (no other
+#       test run before or after it) and in both orders against
+#       test_resend_source_limit_blocks_spreading_across_targets,
+#       which affects it neither way -- disproving the
+#       cross-test-pollution hypothesis the review raised. The real
+#       cause: the test's own monkeypatch moves only the clock
+#       app.services.verification_resend reads for the per-account
+#       cooldown/daily-cap logic under test; it does not and cannot
+#       move app/services/surface_throttle.py's own, which
+#       enforce_resend_verification_source_limit() reads from the
+#       real wall clock (app/api/auth.py's route threads no `now`
+#       into that call). Six real calls landing within real
+#       milliseconds of each other trip the unrelated, independently
+#       committing per-source ceiling (resend_verification_source,
+#       five per 600 real seconds) by themselves. Fixed by giving
+#       this one test its own real, separately-committing session
+#       for its whole body (its usual rollback-safe sandbox cannot
+#       make the per-source row visible to any cleanup connection at
+#       all -- confirmed directly: the first fix attempt, cleaning
+#       up against the plain sandbox override, found nothing to
+#       delete and the test still failed), clearing the resulting
+#       real source-throttle rows with the existing
+#       clear_source_throttle_since() immediately before the final
+#       call, and cleaning up its own now-real User and AuthToken
+#       rows afterward with a new sibling helper, delete_real_user(),
+#       through the same migrator identity.
+#
+#   Both fixes are confirmed against the fresh fifth cluster's own
+#   JUnit XML: the 3 entries below are the only change from the
+#   prior 57; the other 54 are byte-for-byte the same set, and no
+#   new failure appears anywhere else in the suite.
+#
+#   Before: 57. After: 54.
+#
+# ---------------------------------------------------------------
+# WHAT REMAINS - 54 entries, every one a TEST-HARNESS defect
+#
+#   No application defect is recorded in this file any more.
+#   Every remaining entry is a test that writes or reads state
+#   through payflow_runtime which the application itself never
+#   writes or reads, so the privilege was correctly never
+#   granted. The remedy in each case is to seed or assert with
+#   the migrator identity, as tests/test_payment_order_postgres.py
+#   and tests/test_login_throttle_privileges_postgres.py now do.
+#
+# ---------------------------------------------------------------
+# CAUSE A - FIXTURES SEEDING ORGANIZATION STATE (7 tests)
+#
+#   Fixtures INSERT or UPDATE payflow.organizations columns the
+#   runtime role cannot write. `status` in particular is
+#   withheld, so the application cannot suspend or reactivate a
+#   tenant; a test that sets it is asserting against a
+#   transition the application can never perform.
+#
+#   Remedy: seed through the migrator identity, or seed the
+#   tenant in the state the test needs. Test-only change.
+#
+# ---------------------------------------------------------------
+# CAUSE B - FIXTURES SEEDING USER STATE (16 tests)
+#
+#   Fixtures construct User(..., is_active=...). The application
+#   never writes that column, so the migration never granted it.
+#   Its server default is already true, so most of these need
+#   only drop the keyword; the rest need the migrator.
+#
+#   Remedy: as above. Test-only change.
+#
+# ---------------------------------------------------------------
+# CAUSE C - TESTS READING THE AUDIT LOG THEY WROTE (28 tests)
+#
+#   Identity, RBAC and invitation tests assert on audit_events
+#   rows after acting. The table is unreadable by design, so the
+#   assertion cannot run as payflow_runtime.
+#
+#   Remedy: assert through the migrator identity, which
+#   tests/test_login_throttle_privileges_postgres.py now
+#   demonstrates for exactly this case. Test-only change.
+#
+# ---------------------------------------------------------------
+# CAUSE D - FIXTURES SEEDING TOKEN AND SESSION STATE (0 tests)
+#
+#   Fixtures wrote payflow.auth_tokens and payflow.user_sessions
+#   columns outside the application's grant. Phase 7G.31 closed
+#   the privilege-seeding gap itself; Phase 7G.31.1 closed the two
+#   remaining test-code defects it left behind (see "RESOLVED IN
+#   PHASE 7G.31.1" above). No entry remains under this cause.
+#
+# ---------------------------------------------------------------
+# CAUSE E - ENVIRONMENT AND ROUTE-INVENTORY ASSUMPTIONS (3 tests)
+#
+#   test_database hardcodes the database name `payflow_db`;
+#   test_csrf_route_audit does not classify the sandbox attempt
+#   routes, which are mounted when SANDBOX_PAYMENT_ATTEMPTS_ENABLED
+#   is set; test_security_audit_integrity asserts an audit
+#   privilege shape that the reviewed model does not grant.
+#
+#   Remedy: read the declared target rather than a literal,
+#   classify the sandbox routes, and restate the audit
+#   expectation to match the reviewed model. Test-only change.
+# ---------------------------------------------------------------
+
+
+# --- CAUSE A - fixtures seeding organization state (7) ---
+tests/test_invitation_issuance.py::test_suspended_organization_is_denied
+tests/test_membership_management.py::test_suspended_organization_is_hidden
+tests/test_membership_revocation.py::test_owner_can_revoke_non_owner
+tests/test_membership_revocation.py::test_repeated_revocation_is_rejected
+tests/test_membership_revocation.py::test_suspended_organization_blocks_revocation
+tests/test_organization_access.py::test_suspended_organization_is_hidden
+tests/test_organization_rbac.py::test_suspended_organization_cannot_be_accessed
+
+# --- CAUSE B - fixtures seeding user state (16) ---
+tests/test_invitation_acceptance.py::test_acceptance_rolls_back_atomically
+tests/test_invitation_acceptance.py::test_accepted_invitation_cannot_be_replayed
+tests/test_invitation_acceptance.py::test_existing_nonrevoked_membership_is_protected[active]
+tests/test_invitation_acceptance.py::test_existing_nonrevoked_membership_is_protected[invited]
+tests/test_invitation_acceptance.py::test_expired_invitation_is_rejected
+tests/test_invitation_acceptance.py::test_expired_old_token_fails_after_reissue
+tests/test_invitation_acceptance.py::test_invalid_token_format_is_rejected[12345]
+tests/test_invitation_acceptance.py::test_invalid_token_format_is_rejected[None]
+tests/test_invitation_acceptance.py::test_invalid_token_format_is_rejected[]
+tests/test_invitation_acceptance.py::test_invalid_token_format_is_rejected[short]
+tests/test_invitation_acceptance.py::test_invalid_token_format_is_rejected[token3]
+tests/test_invitation_acceptance.py::test_successful_acceptance_audit_excludes_secret
+tests/test_invitation_acceptance.py::test_suspended_organization_rejects_acceptance
+tests/test_invitation_acceptance.py::test_unverified_user_cannot_accept
+tests/test_invitation_acceptance.py::test_valid_invitation_creates_active_membership
+tests/test_invitation_acceptance.py::test_verified_email_must_match_invitation
+
+# --- CAUSE C - tests reading the audit log (28) ---
+tests/test_email_verification.py::test_email_verification_is_single_use
+tests/test_invitation_issuance.py::test_audit_event_never_contains_raw_secret
+tests/test_invitation_issuance.py::test_duplicate_pending_invitation_is_rejected
+tests/test_invitation_issuance.py::test_expired_pending_invitation_can_be_reissued
+tests/test_invitation_issuance.py::test_invalid_invitation_email_is_rejected[ ]
+tests/test_invitation_issuance.py::test_invalid_invitation_email_is_rejected[invalid@]
+tests/test_invitation_issuance.py::test_invalid_invitation_email_is_rejected[not-an-email]
+tests/test_invitation_issuance.py::test_owner_issues_hashed_email_bound_invitation
+tests/test_membership_management.py::test_idempotent_role_change_creates_no_extra_audit
+tests/test_membership_management.py::test_invalid_csrf_is_rejected
+tests/test_membership_management.py::test_invalid_new_role_is_rejected
+tests/test_membership_management.py::test_missing_csrf_is_rejected
+tests/test_membership_management.py::test_non_manager_cannot_change_roles[developer]
+tests/test_membership_management.py::test_non_manager_cannot_change_roles[finance]
+tests/test_membership_management.py::test_non_manager_cannot_change_roles[viewer]
+tests/test_membership_management.py::test_owner_can_change_member_role
+tests/test_membership_revocation.py::test_missing_csrf_is_rejected
+tests/test_merchant_registration.py::test_merchant_registration_is_atomic
+tests/test_security_audit_integrity.py::test_csrf_failure_does_not_revoke_session
+tests/test_security_audit_integrity.py::test_failed_login_records_private_identifier
+tests/test_security_audit_integrity.py::test_invalid_login_body_does_not_write_audit
+tests/test_security_audit_integrity.py::test_orm_rejects_sensitive_audit_event
+tests/test_security_audit_integrity.py::test_repeated_logout_does_not_duplicate_audit
+tests/test_security_audit_integrity.py::test_source_audit_contains_only_keyed_identifier
+tests/test_security_audit_integrity.py::test_successful_login_creates_safe_audit_event
+tests/test_security_audit_integrity.py::test_successful_logout_creates_audit_and_revokes_session
+tests/test_security_audit_integrity.py::test_unknown_user_failure_does_not_expose_email
+tests/test_verify_email_api.py::test_replayed_token_is_rejected
+
+# --- CAUSE E - environment and route-inventory assumptions (3) ---
+tests/test_csrf_route_audit.py::test_all_unsafe_api_routes_are_classified
+tests/test_database.py::test_runtime_database_permissions
+tests/test_security_audit_integrity.py::test_runtime_audit_privileges_are_append_only

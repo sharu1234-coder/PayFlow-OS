@@ -3,13 +3,13 @@
 No PostgreSQL, HTTP requests, or payment processing.
 """
 
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from app.core.config import Settings
 from app.main import create_app
+from tests._settings_double import settings_double
 
 
 SANDBOX_PATH = (
@@ -34,7 +34,11 @@ def test_sandbox_router_registration(
     enabled,
     expected,
 ):
-    settings = SimpleNamespace(
+    # Built from `Settings.model_fields`, so a field the
+    # application starts reading later cannot turn this into an
+    # AttributeError about configuration instead of a statement
+    # about routers. See tests/_settings_double.py.
+    settings = settings_double(
         app_env=environment,
         sandbox_payment_attempts_enabled=enabled,
     )

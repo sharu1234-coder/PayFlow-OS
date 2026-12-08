@@ -43,8 +43,32 @@ class FakeSession:
             all=lambda: list(self.attempts)
         )
 
-    def add(self, entity):
-        self.added.append(entity)
+    def execute(self, statement):
+        # The creator emits an explicit Core INSERT, so what is
+        # recorded is the compiled parameter set. A column the
+        # statement does not name is absent from it entirely,
+        # which is a stronger property than its value being None.
+        #
+        # Since Phase 7G.11 the creator also records a payment
+        # audit event, which is a second Core INSERT against a
+        # different table. They are classified apart so the
+        # ordering assertion stays meaningful and so `added`
+        # keeps meaning "the attempt row".
+        table = getattr(statement, "table", None)
+        name = getattr(table, "name", "")
+
+        if name == "payment_audit_events":
+            self.statements.append(("audit", statement))
+        else:
+            self.statements.append(("insert", statement))
+            self.added.append(dict(statement.compile().params))
+
+        self.flushes += 1
+
+        if self.flush_error is not None:
+            raise self.flush_error
+
+        return SimpleNamespace(rowcount=1)
 
     def flush(self):
         self.flushes += 1
@@ -92,7 +116,7 @@ def create(db):
 def test_first_attempt_inherits_order_amount_and_no_commit(db):
     result = create(db)
 
-    assert result.id == db.added[0].id
+    assert result.id == db.added[0]["id"]
     assert result.organization_id == ORG_ID
     assert result.order_id == ORDER_ID
     assert result.attempt_number == 1
@@ -101,11 +125,13 @@ def test_first_attempt_inherits_order_amount_and_no_commit(db):
     assert result.provider_code == "sandbox"
     assert result.state is PaymentState.CREATED
 
-    attempt = db.added[0]
+    inserted = db.added[0]
 
-    assert attempt.status == "created"
-    assert attempt.provider_payment_id is None
-    assert db.flushes == 1
+    assert inserted["status"] == "created"
+    assert "provider_payment_id" not in inserted
+    assert "created_at" not in inserted
+    # Two statements: the attempt insert and its audit record.
+    assert db.flushes == 2
     assert db.commits == 0
     assert db.rollbacks == 0
 
@@ -113,9 +139,18 @@ def test_first_attempt_inherits_order_amount_and_no_commit(db):
 def test_parent_order_is_locked_before_attempt_query(db):
     create(db)
 
+    # The order lock comes first, then the attempts query, then
+    # the insert. The insert is recorded here too now that the
+    # creator emits it explicitly rather than through a flush.
+    #
+    # The audit record comes last, and inside the same
+    # transaction: the attempt and the record of who created it
+    # commit together or not at all.
     assert [kind for kind, _ in db.statements] == [
         "order",
         "attempts",
+        "insert",
+        "audit",
     ]
 
     order_statement = db.statements[0][1]
@@ -330,11 +365,11 @@ def test_unrelated_database_integrity_error_propagates(db):
 def test_no_gateway_result_or_successful_state(db):
     create(db)
 
-    attempt = db.added[0]
+    inserted = db.added[0]
 
-    assert attempt.status == "created"
-    assert attempt.provider_payment_id is None
-    assert attempt.provider_code == (
+    assert inserted["status"] == "created"
+    assert "provider_payment_id" not in inserted
+    assert inserted["provider_code"] == (
         service.SANDBOX_PROVIDER_CODE
     )
 

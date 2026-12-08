@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql.dml import Insert, Update
+from sqlalchemy.sql.selectable import Select
 
 from app.models.payments import (
     PaymentAttempt,
@@ -46,7 +47,24 @@ def make_intent(order=ORDER):
 
 
 class FakeSession:
+    """A stand-in for a PostgreSQL session in one transaction.
+
+    `tenant` is what the session reports as its bound tenant
+    context, and it defaults to the fixture's organization
+    because the real resolver binds one as part of authorizing.
+    Phase 7G.13 made the service assert that explicitly, so a
+    future change that puts an RLS-filtered read ahead of the
+    key claim fails loudly instead of treating an empty result
+    as "no such key". Set `tenant = None` to exercise that.
+
+    The context read is deliberately NOT recorded in `executed`:
+    several tests assert the exact number and order of the
+    statements this service emits, and the context read is a
+    precondition rather than one of them.
+    """
+
     def __init__(self):
+        self.tenant = str(ORG)
         self.order = SimpleNamespace(
             organization_id=ORG,
             id=ORDER,
@@ -55,6 +73,14 @@ class FakeSession:
             status="open",
         )
         self.claimed_id = uuid.uuid4()
+        # Whether a provider-backed initiation is mid-flight for
+        # this order. Phase 7G.15 made both creation paths ask,
+        # under the order lock, because a provider-less attempt
+        # created in that window would consume the order's one
+        # live-attempt slot and leave a real provider payment
+        # with nowhere to be recorded. None means "no".
+        self.initiation_in_progress = None
+        self.guard_reads = 0
         self.record = None
         self.original_attempt = None
         self.update_rowcount = 1
@@ -83,6 +109,24 @@ class FakeSession:
         )
 
     def execute(self, statement):
+        if "current_setting" in str(statement):
+            return SimpleNamespace(
+                scalar_one=lambda: self.tenant
+            )
+
+        if isinstance(statement, Select):
+            # The in-progress guard. Handled before the
+            # recording below, exactly like the context read
+            # above: several tests assert the exact number and
+            # order of the statements this service emits, and a
+            # precondition read is not one of them. It is
+            # counted, so a test can still require it.
+            self.guard_reads += 1
+
+            return SimpleNamespace(
+                first=lambda: self.initiation_in_progress
+            )
+
         self.executed.append(statement)
 
         if isinstance(statement, Insert):
@@ -184,6 +228,36 @@ def prepare_replay(db, *, status="failed"):
         provider_payment_id=None,
         status=status,
     )
+
+
+def test_the_order_is_checked_for_an_initiation_in_flight(db):
+    """Phase 7G.15 made both creation paths ask the question.
+
+    A provider-backed initiation commits its intent to call the
+    provider and then calls it with no transaction open. A
+    provider-less attempt created in that window would consume
+    the order's one live-attempt slot and leave a real provider
+    payment with nowhere to be recorded, so this path refuses
+    while one is unresolved.
+
+    The read is a precondition rather than one of the statements
+    this service emits, so the fake session counts it instead of
+    recording it. It is counted precisely so that removing it
+    fails here rather than passing quietly.
+    """
+
+    call(db)
+
+    assert db.guard_reads == 1
+
+
+def test_an_initiation_in_flight_blocks_this_path(db):
+    db.initiation_in_progress = ("OTHER_KEY_000001",)
+
+    with pytest.raises(
+        service.AttemptIdempotencyKeyConflict
+    ):
+        call(db)
 
 
 def test_new_key_creates_once_without_commit(db):
@@ -630,3 +704,50 @@ def test_authorized_role_survives_post_lock_recheck(
 
     assert db.commits == 0
     assert db.rollbacks == 0
+
+
+# ---------------------------------------------------------------
+# The tenant-context precondition (Phase 7G.13)
+# ---------------------------------------------------------------
+
+
+def test_no_tenant_context_refuses_before_claiming_a_key(db):
+    """The guard, and what it protects.
+
+    `payment_attempt_idempotency_records` is under a row-level
+    security policy. The claim is the first statement this
+    service emits and an unbound claim is refused by the policy,
+    so a missing context cannot be read as "no existing attempt"
+    today. The guard makes that independent of statement order.
+    """
+
+    from app.core.tenant_context import MissingTenantContext
+
+    db.tenant = None
+
+    with pytest.raises(MissingTenantContext):
+        service.create_sandbox_payment_attempt_idempotent(
+            db,
+            actor_user_id=ACTOR,
+            intent=make_intent(),
+        )
+
+    # No key was burned and no attempt was created.
+    assert db.executed == []
+    assert db.created_calls == []
+
+
+def test_an_empty_tenant_context_is_also_refused(db):
+    from app.core.tenant_context import MissingTenantContext
+
+    db.tenant = ""
+
+    with pytest.raises(MissingTenantContext):
+        service.create_sandbox_payment_attempt_idempotent(
+            db,
+            actor_user_id=ACTOR,
+            intent=make_intent(),
+        )
+
+    assert db.executed == []
+    assert db.created_calls == []

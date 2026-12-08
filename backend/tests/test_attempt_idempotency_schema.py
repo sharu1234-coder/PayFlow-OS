@@ -170,10 +170,27 @@ def test_status_mapping_and_fingerprint_constraints():
         checks["ck_attempt_idem_status_mapping"].sqltext
     )
 
+    # Phase 7G.15 widened the vocabulary and restated the
+    # mapping in terms of the one status that *requires* an
+    # attempt number, so that a refused or unresolved
+    # initiation is storable without one. The property is
+    # unchanged: completed means there is an attempt, and every
+    # other status means there is not.
     assert "attempt_number IS NULL" in mapping
     assert "attempt_number IS NOT NULL" in mapping
-    assert "'reserved'" in mapping
     assert "'completed'" in mapping
+
+    status = str(
+        checks["ck_attempt_idem_status_valid"].sqltext
+    )
+
+    for value in (
+        "reserved",
+        "completed",
+        "failed",
+        "requires_reconciliation",
+    ):
+        assert f"'{value}'" in status, value
 
     fingerprint = str(
         checks["ck_attempt_idem_fingerprint_format"].sqltext

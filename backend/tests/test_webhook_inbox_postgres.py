@@ -334,8 +334,34 @@ def exercise_ingestion(conn, monkeypatch):
             )
 
             ensure(not first.replayed, "First delivery was replayed")
-            ensure(first.status == "received", "Wrong inbox status")
             ensure(count_inbox(db) == 1, "First insertion failed")
+
+            # The receipt deliberately does not carry the stored
+            # status: the inbox-write identity is not entitled to
+            # read processing state. Verify it directly instead,
+            # which is the stronger check anyway - it reads the
+            # row rather than trusting the service's own report.
+            stored_state = db.execute(
+                text(
+                    "SELECT status, processed_at "
+                    "FROM payflow.provider_event_inbox "
+                    "WHERE id = :record_id"
+                ),
+                {"record_id": first.record_id},
+            ).one()
+
+            ensure(
+                stored_state[0] == "received",
+                "Wrong inbox status",
+            )
+            ensure(
+                stored_state[1] is None,
+                "A newly ingested event must not be processed",
+            )
+            ensure(
+                not hasattr(first, "status"),
+                "The receipt must not expose processing state",
+            )
 
             print("PASS: First verified event stored")
 

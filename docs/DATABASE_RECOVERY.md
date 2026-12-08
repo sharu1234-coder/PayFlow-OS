@@ -86,6 +86,84 @@ For a full restore drill:
 
 Never restore over payflow_db during a test.
 
+## Key availability is part of the restore (Phase 7G.14)
+
+Added because this document did not mention keys at all, which
+Phase 7G.7 recorded as a defect: a restore drill would report
+success while producing a database whose provider credentials
+cannot be opened.
+
+Since Phase 7G.14 that is not a theoretical gap. Provider webhook
+signing secrets are envelope-encrypted: each secret is sealed
+under a data key, and that data key is stored **only in wrapped
+form**. Unwrapping it requires the key-encryption key, which is
+not in the database, not in the dump, and not derivable from
+either.
+
+**A restored database without the key-encryption key is inert,
+not degraded.** Every byte of every credential is present and
+opens nothing. That is the property the envelope layer exists to
+buy -- a stolen backup is useless -- and it is the same sentence
+as the recovery risk.
+
+### What a restore drill must now include
+
+A restore that does not decrypt has not been tested.
+
+1. Restore the database as the drill below describes.
+2. Confirm the restored `payflow.provider_webhook_credentials`
+   rows carry the expected scheme markers:
+
+       SELECT envelope_version, count(*)
+       FROM payflow.provider_webhook_credentials
+       GROUP BY envelope_version;
+
+3. **Decrypt at least one credential from the restored rows**,
+   using the key-wrapping configuration the recovered
+   environment will actually run with -- not a copy kept beside
+   the dump, which would prove nothing about the real recovery
+   path.
+4. Record the time from "dump in hand" to "a credential
+   decrypted", not to "database accepting connections". The
+   second number is not a recovery.
+
+### The residual, stated plainly
+
+A credential still at `envelope_version = 1` was sealed directly
+under a key in process configuration. Those rows **are**
+recoverable from a dump plus a configuration snapshot, which is
+gap G5 for exactly those rows. Re-sealing is an operator task
+with a finish line; see `docs/DEPLOYMENT_RUNBOOK.md`. Until that
+query returns only `2`, the backup of this database must be
+handled, stored and access-audited as a secret.
+
+### What is NOT decided, and therefore not protected
+
+There is **no key escrow**, by design -- key material that can be
+exported is key material that can be stolen. The consequence is
+that the deletion window and replication of the key are the
+*entire* recovery story, and neither exists yet:
+
+- **Key deletion protection:** undecided. ADR 0002 D3 recommends
+  it with the longest available deletion window. Nothing
+  implements it, because there is no key-management service yet.
+- **Multi-region key replication:** undecided, same reason. A
+  single-region key makes regional failure equivalent to total
+  credential loss.
+- **Recovery custody:** undecided. Who may restore, who may
+  approve a restore, and who holds the second approval for a
+  key-policy change are all open in ADR 0002 D2.
+- **Tenant re-provisioning path:** not written. This is the
+  residual procedure for the case where the key is genuinely
+  gone: every merchant must rotate their provider webhook
+  secret. Knowing roughly how long that takes is the difference
+  between a bad week and an existential incident.
+
+Until those are decided, the honest statement is that this
+platform can make a backup inert and cannot yet guarantee it can
+recover from losing the key that makes it readable. Both halves
+belong in the same sentence.
+
 ## Evidence and sign-off
 Capture:
 - Backup job identity and completion time.

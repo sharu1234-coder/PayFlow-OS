@@ -169,6 +169,34 @@ def test_invalid_registration_is_rejected(registration_client):
     ).status_code == 422
 
 
+def test_registration_source_limit_blocks_mass_account_creation(
+    registration_client,
+):
+    """Phase 7G.21. Ten registrations from one address, then stop.
+
+    The real configured ceiling, not a test double: this proves
+    the default that ships, not an arbitrary one.
+    """
+
+    client, _ = registration_client
+
+    for _ in range(10):
+        response = client.post(
+            "/api/v1/auth/register",
+            json=registration_payload(),
+        )
+
+        assert response.status_code == 201
+
+    throttled = client.post(
+        "/api/v1/auth/register",
+        json=registration_payload(),
+    )
+
+    assert throttled.status_code == 429
+    assert "Retry-After" in throttled.headers
+
+
 def test_registration_disabled_outside_development(
     registration_client,
     monkeypatch,

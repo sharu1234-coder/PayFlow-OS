@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass
 from enum import Enum
 
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -24,6 +24,9 @@ from app.payments.attempt_policy import (
 from app.payments.contracts import Money, PaymentState
 from app.services.organization_access import get_accessible_organization
 from app.services.organization_rbac import permissions_for_role
+from app.core import metrics
+from app.services import payment_audit
+from app.models import payment_audit as audit_vocabulary
 
 
 SANDBOX_PROVIDER_CODE = "sandbox"
@@ -34,6 +37,34 @@ _ATTEMPT_NUMBER_CONSTRAINT = (
 
 _ACTIVE_ATTEMPT_INDEX = (
     "ux_payment_attempts_one_live_or_successful"
+)
+
+# The exact columns this writer may name, pinned so the emitted
+# INSERT is a property of this list and not of mapper state.
+#
+# provider_payment_id is absent deliberately. The creator
+# performs no provider call, so it has no provider reference to
+# record, and a column-level INSERT privilege that withholds the
+# column is what will eventually make assigning a provider
+# reference a separately privileged operation.
+#
+# Omitting the keyword from an ORM construction does NOT achieve
+# this: provider_payment_id is a plain nullable mapped column
+# with no default, so a flush names it either way. That was
+# confirmed against PostgreSQL 18 by
+# tests/test_reference_orm_insert_sql_postgres.py. An explicit
+# Core INSERT is therefore the mechanism, not an optimisation.
+#
+# created_at is absent because the database owns it.
+ATTEMPT_INSERT_COLUMNS = (
+    "id",
+    "organization_id",
+    "order_id",
+    "attempt_number",
+    "amount_minor_units",
+    "currency",
+    "provider_code",
+    "status",
 )
 
 
@@ -198,22 +229,30 @@ def create_sandbox_payment_attempt(
         currency=order.currency,
     )
 
-    attempt = PaymentAttempt(
-        id=uuid.uuid4(),
-        organization_id=organization_id,
-        order_id=order_id,
-        attempt_number=attempt_number,
-        amount_minor_units=amount.minor_units,
-        currency=amount.currency,
-        provider_code=SANDBOX_PROVIDER_CODE,
-        provider_payment_id=None,
-        status=PaymentState.CREATED.value,
+    attempt_id = uuid.uuid4()
+
+    values = {
+        "id": attempt_id,
+        "organization_id": organization_id,
+        "order_id": order_id,
+        "attempt_number": attempt_number,
+        "amount_minor_units": amount.minor_units,
+        "currency": amount.currency,
+        "provider_code": SANDBOX_PROVIDER_CODE,
+        "status": PaymentState.CREATED.value,
+    }
+
+    # An explicit Core INSERT over the pinned column list. See
+    # ATTEMPT_INSERT_COLUMNS for why this is not an ORM flush.
+    statement = insert(PaymentAttempt.__table__).values(
+        {
+            name: values[name]
+            for name in ATTEMPT_INSERT_COLUMNS
+        }
     )
 
-    db.add(attempt)
-
     try:
-        db.flush()
+        db.execute(statement)
 
     except IntegrityError as error:
         if _is_attempt_uniqueness_conflict(error):
@@ -223,13 +262,39 @@ def create_sandbox_payment_attempt(
 
         raise
 
+    # Mandatory audit, inside the caller's transaction. The
+    # attempt carries its order too, so one order's whole
+    # history can be assembled from the trail alone.
+    payment_audit.record_event(
+        db,
+        organization_id=organization_id,
+        event_type=audit_vocabulary.ATTEMPT_CREATED,
+        subject_type=audit_vocabulary.SUBJECT_PAYMENT_ATTEMPT,
+        subject_id=values["id"],
+        related_order_id=order_id,
+        actor_type=audit_vocabulary.ACTOR_MERCHANT_USER,
+        actor_id=str(actor_user_id),
+        outcome=audit_vocabulary.OUTCOME_SUCCEEDED,
+        event_metadata={
+            "attempt_number": values["attempt_number"],
+            "provider_code": values["provider_code"],
+            "currency": values["currency"],
+            "amount_minor_units": values["amount_minor_units"],
+            "status": values["status"],
+        },
+    )
+
+    metrics.PAYMENT_ATTEMPTS_CREATED.increment(
+        outcome="created"
+    )
+
     # Intentionally no commit here.
     return CreatedSandboxPaymentAttempt(
-        id=attempt.id,
-        organization_id=attempt.organization_id,
-        order_id=attempt.order_id,
-        attempt_number=attempt.attempt_number,
+        id=attempt_id,
+        organization_id=organization_id,
+        order_id=order_id,
+        attempt_number=attempt_number,
         amount=amount,
-        provider_code=attempt.provider_code,
+        provider_code=SANDBOX_PROVIDER_CODE,
         state=PaymentState.CREATED,
     )

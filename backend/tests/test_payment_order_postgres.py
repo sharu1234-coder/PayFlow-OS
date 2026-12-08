@@ -1,14 +1,28 @@
-﻿"""Rollback-only PostgreSQL integration tests for payment orders."""
+﻿"""Rollback-only PostgreSQL integration tests for payment orders.
 
+Explicit opt-in only, against the independently attested
+disposable lab.
+
+Ported to the shared harness in Phase 7G.10. Before that this
+file hardcoded `payflow_db` on port 5432 and asserted that
+identity in the fixture, so the only database it could ever run
+against was the protected development database, and the CI
+workflow had to ignore the file entirely. Nothing about the
+tests themselves changed; only how the target is resolved and
+verified.
+"""
+
+import os
 import uuid
 
 import pytest
-from sqlalchemy import func, select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import create_engine, func, select
+from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import NullPool
 
-from app.core.config import get_settings
-from app.core.database import engine
+from tests import _lab_target as lab
+
 from app.models import (
     User,
     Organization,
@@ -54,6 +68,21 @@ def create_order(db, user_id, organization_id, reference):
 
 
 def count_orders(db, organization_id):
+    """Count one tenant's orders, as the runtime role.
+
+    Phase 7G.13 put `payment_orders` under a row-level security
+    policy, so this harness read needs the tenant context an
+    authorized service call binds. Binding one tenant at a time
+    is also what makes this a per-tenant count rather than a
+    global one, which is what every caller here assumes.
+
+    A test that counts two tenants in one transaction must
+    therefore call this once per tenant, which it does: each
+    call rebinds.
+    """
+
+    bind_tenant(db, organization_id)
+
     return db.scalar(
         select(func.count())
         .select_from(PaymentOrder)
@@ -63,61 +92,93 @@ def count_orders(db, organization_id):
     )
 
 
-@pytest.fixture
-def sandbox():
-    settings = get_settings()
-    url = make_url(settings.database_url)
+SELECTOR_VAR = "PAYFLOW_PAYMENT_ORDER_TEST_DB"
 
-    if (
-        settings.app_env != "development"
-        or url.database != "payflow_db"
-        or url.username != "payflow_runtime"
-        or url.host not in (
-            "localhost",
-            "127.0.0.1",
-            "::1",
-        )
-        or url.port not in (None, 5432)
-    ):
-        raise RuntimeError(
-            "Refusing integration test outside "
-            "the established development/CI database."
-        )
+
+def _declared_database():
+    try:
+        return lab.declared_target()[2]
+    except lab.LabUnavailable:
+        return None
+
+
+# Two independent conditions, both required: the file has to be
+# selected by name, and the selector has to agree with the
+# declared approved target. A selector naming some other
+# database skips rather than connecting somewhere unintended.
+pytestmark = pytest.mark.skipif(
+    not os.environ.get(SELECTOR_VAR)
+    or os.environ.get(SELECTOR_VAR) != _declared_database(),
+    reason="Explicit attested lab opt-in required",
+)
+
+
+def _engine(role):
+    return create_engine(
+        lab.role_url(role),
+        poolclass=NullPool,
+        connect_args={"connect_timeout": 10},
+    )
+
+
+ACTOR_NAMES = (
+    "owner",
+    "admin",
+    "developer",
+    "finance",
+    "viewer",
+    "other_owner",
+    "revoked",
+)
+
+
+@pytest.fixture(scope="module")
+def seeded():
+    """Identity fixture data, written with the migrator identity.
+
+    Phase 7G.10 split this out of the old single-connection
+    fixture. The rows below set `users.is_active`,
+    `organizations.status` and `organization_memberships.status`,
+    and `payflow_runtime` holds no INSERT or UPDATE privilege on
+    any of those columns -- deliberately, so the application
+    cannot activate a user, un-suspend a tenant or revive a
+    revoked membership. Seeding them through the runtime identity
+    is refused with SQLSTATE 42501, which is why this file could
+    only ever have run against a hand-configured database.
+
+    So the schema owner seeds, and commits, because a second
+    connection cannot see an uncommitted row. Teardown removes
+    every row it created, in foreign-key order.
+
+    The tests themselves still run as `payflow_runtime` against a
+    rolled-back transaction, so the privilege realism that
+    matters -- what the application itself can do -- is kept.
+    """
+
+    engine = _engine(lab.MIGRATOR_ROLE)
 
     with engine.connect() as connection:
-        outer = connection.begin()
+        lab.verify_connected_server(
+            connection,
+            expected_role=lab.MIGRATOR_ROLE,
+        )
 
-        try:
-            database, role = connection.execute(
-                text(
-                    "SELECT current_database(), current_user"
-                )
-            ).one()
+    suffix = uuid.uuid4().hex
+    data = None
 
-            assert database == "payflow_db"
-            assert role == "payflow_runtime"
-
+    try:
+        with engine.begin() as connection:
             with session_for(connection) as db:
                 with db.begin():
-                    names = (
-                        "owner",
-                        "admin",
-                        "developer",
-                        "finance",
-                        "viewer",
-                        "other_owner",
-                        "revoked",
-                    )
-
                     actors = {}
 
-                    for name in names:
+                    for name in ACTOR_NAMES:
                         actor = User(
                             email=(
                                 "payment-"
                                 + name
                                 + "-"
-                                + uuid.uuid4().hex
+                                + suffix
                                 + "@example.invalid"
                             ),
                             password_hash=(
@@ -133,23 +194,28 @@ def sandbox():
 
                     org_a = Organization(
                         name="Integration Merchant Alpha",
-                        slug=(
-                            "payment-alpha-"
-                            + uuid.uuid4().hex[:16]
-                        ),
+                        slug="payment-alpha-" + suffix[:16],
                         status="active",
                     )
 
                     org_b = Organization(
                         name="Integration Merchant Beta",
-                        slug=(
-                            "payment-beta-"
-                            + uuid.uuid4().hex[:16]
-                        ),
+                        slug="payment-beta-" + suffix[:16],
                         status="active",
                     )
 
-                    db.add_all([org_a, org_b])
+                    # Pre-suspended rather than suspended by a test.
+                    # The runtime role cannot write
+                    # organizations.status, so a test that flipped it
+                    # at run time was asserting against a state the
+                    # application itself can never produce.
+                    org_suspended = Organization(
+                        name="Integration Merchant Suspended",
+                        slug="payment-susp-" + suffix[:16],
+                        status="suspended",
+                    )
+
+                    db.add_all([org_a, org_b, org_suspended])
                     db.flush()
 
                     db.add_all([
@@ -161,6 +227,11 @@ def sandbox():
                         MerchantProfile(
                             organization_id=org_b.id,
                             business_name="Test Merchant Beta",
+                            onboarding_status="approved",
+                        ),
+                        MerchantProfile(
+                            organization_id=org_suspended.id,
+                            business_name="Test Merchant Suspended",
                             onboarding_status="approved",
                         ),
                     ])
@@ -194,6 +265,12 @@ def sandbox():
                             role="owner",
                             status="revoked",
                         ),
+                        OrganizationMembership(
+                            organization_id=org_suspended.id,
+                            user_id=actors["owner"].id,
+                            role="owner",
+                            status="active",
+                        ),
                     ])
 
                     db.flush()
@@ -205,15 +282,105 @@ def sandbox():
                         },
                         "org_a": org_a.id,
                         "org_b": org_b.id,
+                        "org_suspended": org_suspended.id,
                     }
 
-            yield connection, data
+        yield data
 
-        finally:
-            # No synthetic identity or payment records
-            # are permanently committed.
-            if outer.is_active:
-                outer.rollback()
+    finally:
+        # Remove every seeded row, children first. Any payment
+        # row a test created was rolled back with its own
+        # transaction, so only the identity rows remain.
+        if data is not None:
+            organizations = [
+                data["org_a"],
+                data["org_b"],
+                data["org_suspended"],
+            ]
+
+            users = list(data["users"].values())
+
+            with engine.begin() as connection:
+                for statement, params in (
+                    (
+                        "DELETE FROM "
+                        "payflow.payment_idempotency_records "
+                        "WHERE organization_id = ANY(:orgs)",
+                        {"orgs": organizations},
+                    ),
+                    (
+                        "DELETE FROM payflow.payment_orders "
+                        "WHERE organization_id = ANY(:orgs)",
+                        {"orgs": organizations},
+                    ),
+                    (
+                        "DELETE FROM "
+                        "payflow.organization_memberships "
+                        "WHERE organization_id = ANY(:orgs)",
+                        {"orgs": organizations},
+                    ),
+                    (
+                        "DELETE FROM payflow.merchant_profiles "
+                        "WHERE organization_id = ANY(:orgs)",
+                        {"orgs": organizations},
+                    ),
+                    (
+                        "DELETE FROM payflow.organizations "
+                        "WHERE id = ANY(:orgs)",
+                        {"orgs": organizations},
+                    ),
+                    (
+                        "DELETE FROM payflow.users "
+                        "WHERE id = ANY(:users)",
+                        {"users": users},
+                    ),
+                ):
+                    connection.execute(sa_text(statement), params)
+
+        engine.dispose()
+
+
+@pytest.fixture
+def sandbox(seeded):
+    """One rolled-back transaction as the restricted identity.
+
+    Phase 7G.10 ported this file off its hardcoded target. It
+    used to demand `payflow_db` on port 5432 -- the protected
+    development database -- and assert that identity inside the
+    fixture, so the only database it could ever run against was
+    the one it must never touch, and the CI workflow had to
+    ignore the whole file.
+
+    It now resolves its target the same way every other
+    PostgreSQL suite does: from the declared approved target,
+    which is the value the session connection guard enforces, so
+    a test and the guard cannot disagree about where they point.
+    `verify_connected_server` then confirms the live server is
+    the attested one, including the postmaster start time, so a
+    stale attestation cannot be reused.
+    """
+
+    engine = _engine(lab.RUNTIME_ROLE)
+
+    try:
+        with engine.connect() as connection:
+            outer = connection.begin()
+
+            try:
+                lab.verify_connected_server(
+                    connection,
+                    expected_role=lab.RUNTIME_ROLE,
+                )
+
+                yield connection, seeded
+
+            finally:
+                # No synthetic payment record is permanently
+                # committed.
+                if outer.is_active:
+                    outer.rollback()
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize(
@@ -329,23 +496,33 @@ def test_revoked_membership_cannot_create_order(sandbox):
 
 
 def test_suspended_organization_cannot_create_order(sandbox):
+    """A suspended tenant cannot create an order.
+
+    The tenant is seeded suspended by the schema owner rather
+    than suspended here. `payflow_runtime` holds no UPDATE
+    privilege on `organizations.status`, so the old form of this
+    test -- flipping the status through the application's own
+    identity -- was asserting against a transition the
+    application can never perform, and was refused with
+    SQLSTATE 42501 against a correctly privileged database.
+    """
+
     connection, data = sandbox
 
     with session_for(connection) as db:
         with db.begin():
             organization = db.get(
                 Organization,
-                data["org_a"],
+                data["org_suspended"],
             )
 
-            organization.status = "suspended"
-            db.flush()
+            assert organization.status == "suspended"
 
             with pytest.raises(PaymentOrderAccessDenied):
                 create_order(
                     db,
                     data["users"]["owner"],
-                    data["org_a"],
+                    data["org_suspended"],
                     "suspended-" + uuid.uuid4().hex,
                 )
 
@@ -428,6 +605,7 @@ def test_payment_order_transaction_rollback(sandbox):
 
 from app.models.payments import PaymentIdempotencyRecord
 from app.payments.contracts import CreatePaymentCommand
+from app.core.tenant_context import bind_tenant
 from app.services.payment_order_idempotency import (
     PaymentIdempotencyKeyConflict,
     PaymentIdempotencyStateUnavailable,
@@ -723,6 +901,14 @@ def test_incomplete_record_fails_closed(sandbox, status):
 
     with session_for(connection) as db:
         with db.begin():
+            # Phase 7G.12 put the idempotency records under
+            # row-level security, so seeding one as the runtime
+            # role needs the tenant context that an authorized
+            # service call binds. The service call below binds it
+            # again through its own authorization step; this is
+            # only for the seed that precedes it.
+            bind_tenant(db, data["org_a"])
+
             db.add(
                 PaymentIdempotencyRecord(
                     id=uuid.uuid4(),
@@ -759,6 +945,14 @@ def test_completed_record_without_order_fails_closed(sandbox):
 
     with session_for(connection) as db:
         with db.begin():
+            # Phase 7G.12 put the idempotency records under
+            # row-level security, so seeding one as the runtime
+            # role needs the tenant context that an authorized
+            # service call binds. The service call below binds it
+            # again through its own authorization step; this is
+            # only for the seed that precedes it.
+            bind_tenant(db, data["org_a"])
+
             db.add(
                 PaymentIdempotencyRecord(
                     id=uuid.uuid4(),

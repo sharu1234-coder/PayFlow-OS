@@ -3,11 +3,16 @@ import hmac
 import ipaddress
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select, text
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models import AuditEvent
+from app.services.source_throttle_store import (
+    SOURCE_SCOPE,
+    count_recent_attempts,
+    record_attempt,
+)
 
 
 SOURCE_ATTEMPT_LIMIT = 30
@@ -15,6 +20,11 @@ SOURCE_WINDOW = timedelta(minutes=10)
 
 SOURCE_ACTION = "identity.login_source_attempt"
 SOURCE_TYPE = "login_source"
+
+# The bucket namespace in payflow.source_throttle_attempts. Since
+# Phase 7G.10 the counter lives there rather than in
+# payflow.audit_events, which the runtime role cannot read.
+THROTTLE_SCOPE = SOURCE_SCOPE
 
 
 class LoginSourceRateLimited(Exception):
@@ -124,16 +134,18 @@ def enforce_login_source_limit(
         {"key": lock_key},
     )
 
+    # The cutoff is computed application-side, unchanged from the
+    # pre-7G.10 implementation. Moving it into SQL as
+    # `now() - interval` would remove clock skew between the
+    # application and the database, but that is a semantic change
+    # and decision D-3 did not authorize it.
     cutoff = datetime.now(timezone.utc) - SOURCE_WINDOW
 
-    attempts = db.scalar(
-        select(func.count(AuditEvent.id))
-        .where(
-            AuditEvent.action == SOURCE_ACTION,
-            AuditEvent.subject_type == SOURCE_TYPE,
-            AuditEvent.subject_id == fingerprint,
-            AuditEvent.created_at >= cutoff,
-        )
+    attempts = count_recent_attempts(
+        db,
+        scope=THROTTLE_SCOPE,
+        fingerprint=fingerprint,
+        cutoff=cutoff,
     )
 
     if attempts >= SOURCE_ATTEMPT_LIMIT:
@@ -141,6 +153,16 @@ def enforce_login_source_limit(
 
     # Count both successful and unsuccessful attempts.
     # Never save the raw IP, email or password here.
+    #
+    # Two writes, one transaction. The counter row is what the
+    # limiter reads; the audit event is the forensic record.
+    # Decision D-1 keeps both.
+    record_attempt(
+        db,
+        scope=THROTTLE_SCOPE,
+        fingerprint=fingerprint,
+    )
+
     db.add(
         AuditEvent(
             organization_id=None,

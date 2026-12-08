@@ -1,6 +1,6 @@
 import secrets
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import select, text
@@ -18,6 +18,7 @@ from app.services.email_verification import (
     consume_email_verification,
     issue_email_verification,
 )
+from tests._privileged_fixtures import expired_auth_token
 
 
 @pytest.fixture
@@ -161,32 +162,38 @@ def test_invalid_token_does_not_verify_user(
         assert db.get(User, user_id).email_verified_at is None
 
 
-def test_expired_token_cannot_be_used(
-    db_connection,
-    seeded_identity,
-):
-    user_id, _ = seeded_identity
-    raw = create_token(db_connection, user_id)
-
-    with new_session(db_connection) as db:
-        with db.begin():
-            record = db.scalar(
-                select(AuthToken).where(
-                    AuthToken.token_hash == hash_secure_token(raw)
+def test_expired_token_cannot_be_used():
+    # CAUSE D (ci/known_failures.txt), Phase 7G.31: payflow_runtime
+    # holds no privilege at all on auth_tokens.created_at, and
+    # expiry_after_creation requires expires_at > created_at, so no
+    # backdate through the application's own role -- as this test
+    # previously attempted -- can ever produce an already-expired
+    # row. The privileged fixture creates one directly, with its
+    # own dedicated user; consume_email_verification() is still
+    # exercised for real.
+    #
+    # Through a fresh, separately-committing session, not this
+    # file's own db_connection fixture: consume_email_verification()
+    # takes ``SELECT ... FOR UPDATE`` on the token row before it
+    # ever checks whether that token is expired. db_connection's
+    # outer transaction never commits (by design, for zero-residue
+    # isolation), so that lock would outlive this one call and block
+    # the privileged fixture's own cleanup, on a different
+    # connection, the moment this ``with`` block exits.
+    with expired_auth_token() as expired:
+        with Session(engine) as db:
+            with db.begin():
+                result = consume_email_verification(
+                    db, expired["raw_token"]
                 )
-            )
 
-            record.created_at = (
-                datetime.now(timezone.utc) - timedelta(days=3)
-            )
-            record.expires_at = (
-                datetime.now(timezone.utc) - timedelta(days=2)
-            )
+        assert result is False
 
-    assert consume_token(db_connection, raw) is False
-
-    with new_session(db_connection) as db:
-        assert db.get(User, user_id).email_verified_at is None
+        with Session(engine) as db:
+            assert (
+                db.get(User, expired["user_id"]).email_verified_at
+                is None
+            )
 
 
 def test_rolled_back_token_is_not_persisted(

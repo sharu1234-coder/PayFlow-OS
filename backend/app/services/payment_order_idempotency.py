@@ -14,7 +14,6 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass
-from enum import Enum
 
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -25,8 +24,15 @@ from app.models.payments import (
     PaymentOrder,
 )
 from app.payments.contracts import CreatePaymentCommand, Money
-from app.services.organization_access import get_accessible_organization
-from app.services.organization_rbac import permissions_for_role
+from app.core.tenant_context import (
+    bind_tenant,
+    require_tenant,
+)
+from app.services.payment_principals import (
+    MerchantUserPrincipal,
+    PrincipalDenied,
+    authorize_principal,
+)
 from app.services.payment_orders import (
     CreatePaymentOrderInput,
     CreatedPaymentOrder,
@@ -87,40 +93,43 @@ def fingerprint_create_payment_command(
     return hashlib.sha256(canonical).hexdigest()
 
 
-def _authorize(
-    db: Session,
-    actor_user_id: uuid.UUID,
-    organization_id: uuid.UUID,
-) -> None:
+def _resolve_principal(actor_user_id, principal):
+    """Exactly one of the two ways of naming who is asking."""
+
+    if (principal is None) == (actor_user_id is None):
+        raise ValueError(
+            "Name the creator with actor_user_id or principal"
+        )
+
+    if principal is not None:
+        return principal
+
     if (
         not isinstance(actor_user_id, uuid.UUID)
         or actor_user_id.int == 0
     ):
         raise ValueError("Valid actor user UUID required")
 
-    access = get_accessible_organization(
-        db,
-        actor_user_id,
-        organization_id,
-    )
+    return MerchantUserPrincipal(user_id=actor_user_id)
 
-    if access is None:
+
+def _authorize(
+    db: Session,
+    principal,
+    organization_id: uuid.UUID,
+) -> None:
+    try:
+        authorize_principal(
+            db,
+            principal=principal,
+            organization_id=organization_id,
+            permission=_REQUIRED_PERMISSION,
+            order_id=None,
+        )
+    except PrincipalDenied:
         raise PaymentOrderAccessDenied(
             "Payment-order creation is not permitted"
-        )
-
-    role = access[1]
-
-    if isinstance(role, Enum):
-        role = role.value
-
-    if (
-        not isinstance(role, str)
-        or _REQUIRED_PERMISSION not in permissions_for_role(role)
-    ):
-        raise PaymentOrderAccessDenied(
-            "Payment-order creation is not permitted"
-        )
+        ) from None
 
 
 def _existing_order(
@@ -161,7 +170,8 @@ def _existing_order(
 def create_payment_order_idempotent(
     db: Session,
     *,
-    actor_user_id: uuid.UUID,
+    actor_user_id: uuid.UUID | None = None,
+    principal=None,
     command: CreatePaymentCommand,
 ) -> IdempotentPaymentOrderResult:
     """Create or replay an order inside a caller-owned transaction.
@@ -194,12 +204,47 @@ def create_payment_order_idempotent(
     if not isinstance(command, CreatePaymentCommand):
         raise TypeError("Expected CreatePaymentCommand")
 
+    creator = _resolve_principal(actor_user_id, principal)
+
     # Authorization precedes key reservation and replay lookups.
     _authorize(
         db,
-        actor_user_id,
+        creator,
         command.organization_id,
     )
+
+    # Bound explicitly, immediately after authorizing, which is
+    # where every other service in this package binds it.
+    #
+    # Until Phase 7G.16 this line was absent and the context
+    # arrived as a side effect of the membership query inside
+    # `get_accessible_organization`. That was true but invisible,
+    # and it stopped being true the moment a principal without a
+    # membership query existed: an API credential authorizes
+    # against its own credential row, so nothing would have bound
+    # a context and the `require_tenant` below would have raised
+    # on every API-created order.
+    bind_tenant(db, command.organization_id)
+
+    # Asserted because the property it protects is positional
+    # rather than structural.
+    #
+    # Measured on PostgreSQL 18.4: with no context bound, the
+    # claim below is refused with 42501 whether or not a record
+    # already exists, because the INSERT policy is evaluated on
+    # the proposed row BEFORE conflict arbitration. The path
+    # therefore cannot reach its replay read without a context,
+    # and a missing context cannot be read as "no existing
+    # payment".
+    #
+    # That holds only while the claim is the FIRST statement. A
+    # plausible future change -- "look for an existing record
+    # first, so a retry does not burn an idempotency key" --
+    # would put an RLS-filtered SELECT ahead of it, and an empty
+    # result from that read is indistinguishable from "no such
+    # key". This guard makes the property independent of
+    # statement order.
+    require_tenant(db)
 
     fingerprint = fingerprint_create_payment_command(command)
 
@@ -255,7 +300,7 @@ def create_payment_order_idempotent(
     # Reservation and order are in the same transaction.
     created = create_payment_order(
         db,
-        actor_user_id=actor_user_id,
+        principal=creator,
         request=CreatePaymentOrderInput(
             organization_id=command.organization_id,
             merchant_order_reference=command.order_reference,

@@ -68,17 +68,38 @@ def order_row(**changes):
     return SimpleNamespace(**values)
 
 
+SYNTHETIC_TENANT = "6f1d2c3b-4a59-4e87-9b0c-1d2e3f4a5b6c"
+
+
 class FakeSession:
+    """A stand-in for a PostgreSQL session in one transaction.
+
+    `tenant` is what the session reports as its bound tenant
+    context. It defaults to a synthetic identifier because a real
+    session reaching this path has one: Phase 7G.13 put
+    `payment_attempts` under a row-level security policy, so
+    `inspect_local_payment_reference` refuses outright without a
+    context rather than reporting every provider reference as
+    unlinked. Pass `tenant=None` to exercise that refusal.
+
+    The context read is deliberately NOT recorded in `calls`.
+    Several tests assert the exact sequence and count of database
+    calls this function makes, and the context read is a
+    precondition rather than one of them.
+    """
+
     def __init__(
         self,
         rows=(),
         *,
         transaction=True,
         dialect="postgresql",
+        tenant=SYNTHETIC_TENANT,
     ):
         self.rows = list(rows)
         self.transaction = transaction
         self.dialect = dialect
+        self.tenant = tenant
         self.calls = []
 
     def in_transaction(self):
@@ -91,6 +112,12 @@ class FakeSession:
 
     def execute(self, statement, parameters=None):
         query = str(statement)
+
+        if "current_setting" in query:
+            return SimpleNamespace(
+                scalar_one=lambda: self.tenant
+            )
+
         self.calls.append(("lock", query))
 
         assert "pg_advisory_xact_lock" in query
@@ -564,3 +591,81 @@ def test_local_linkage_never_authorizes_money_movement(monkeypatch):
     assert not hasattr(result, "retry_payment")
     assert not hasattr(result, "settlement_confirmed")
     assert not hasattr(result, "refund_status")
+
+
+# ---------------------------------------------------------------
+# The tenant-context precondition (Phase 7G.13)
+# ---------------------------------------------------------------
+
+
+def test_no_tenant_context_refuses_rather_than_answering(monkeypatch):
+    """The reason this guard exists.
+
+    `payment_attempts` is under a row-level security policy, so a
+    caller with no context bound would be told every provider
+    reference is unlinked -- silently, inside the payment state
+    machine. The function refuses instead, and touches the
+    database not at all.
+    """
+
+    from app.core.tenant_context import MissingTenantContext
+
+    enable(monkeypatch)
+
+    db = FakeSession(tenant=None)
+
+    with pytest.raises(MissingTenantContext):
+        linkage.inspect_local_payment_reference(
+            db,
+            organization_id=ORG_A,
+            record_id=RECORD_ID,
+        )
+
+    assert db.calls == []
+
+
+def test_an_empty_tenant_context_is_also_refused(monkeypatch):
+    """An empty setting is no context, not a tenant named ''.
+
+    `current_tenant` maps the empty string to None through
+    NULLIF, so a cleared context behaves like an absent one here
+    as well as in the policy.
+    """
+
+    from app.core.tenant_context import MissingTenantContext
+
+    enable(monkeypatch)
+
+    db = FakeSession(tenant="")
+
+    with pytest.raises(MissingTenantContext):
+        linkage.inspect_local_payment_reference(
+            db,
+            organization_id=ORG_A,
+            record_id=RECORD_ID,
+        )
+
+    assert db.calls == []
+
+
+def test_the_guard_runs_after_the_cheaper_validations(monkeypatch):
+    """Order matters for what a caller learns.
+
+    An invalid identifier or a disabled environment is refused
+    before the session is consulted at all, so a malformed
+    request cannot be distinguished from a missing context by
+    whether the database was touched.
+    """
+
+    enable(monkeypatch)
+
+    db = FakeSession(tenant=None)
+
+    with pytest.raises(ValueError):
+        linkage.inspect_local_payment_reference(
+            db,
+            organization_id="not-a-uuid",
+            record_id=RECORD_ID,
+        )
+
+    assert db.calls == []

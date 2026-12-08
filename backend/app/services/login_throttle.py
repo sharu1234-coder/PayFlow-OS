@@ -2,11 +2,16 @@ import hashlib
 import hmac
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select, text
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models import AuditEvent
+from app.services.source_throttle_store import (
+    IDENTIFIER_SCOPE,
+    count_recent_attempts,
+    record_attempt,
+)
 
 
 MAX_FAILED_ATTEMPTS = 5
@@ -14,6 +19,11 @@ FAILURE_WINDOW = timedelta(minutes=15)
 
 FAILED_ACTION = "identity.login_failed"
 FAILED_SUBJECT_TYPE = "login_identifier"
+
+# The bucket namespace in payflow.source_throttle_attempts. Since
+# Phase 7G.10 the counter lives there rather than in
+# payflow.audit_events, which the runtime role cannot read.
+THROTTLE_SCOPE = IDENTIFIER_SCOPE
 
 
 class LoginRateLimited(Exception):
@@ -75,16 +85,18 @@ def enforce_login_attempt_limit(
         {"lock_key": lock_key},
     )
 
+    # The cutoff is computed application-side, unchanged from the
+    # pre-7G.10 implementation. Moving it into SQL as
+    # `now() - interval` would remove clock skew between the
+    # application and the database, but that is a semantic change
+    # and decision D-3 did not authorize it.
     cutoff = datetime.now(timezone.utc) - FAILURE_WINDOW
 
-    recent_failures = db.scalar(
-        select(func.count(AuditEvent.id))
-        .where(
-            AuditEvent.action == FAILED_ACTION,
-            AuditEvent.subject_type == FAILED_SUBJECT_TYPE,
-            AuditEvent.subject_id == fingerprint,
-            AuditEvent.created_at >= cutoff,
-        )
+    recent_failures = count_recent_attempts(
+        db,
+        scope=THROTTLE_SCOPE,
+        fingerprint=fingerprint,
+        cutoff=cutoff,
     )
 
     if recent_failures >= MAX_FAILED_ATTEMPTS:
@@ -99,6 +111,18 @@ def record_failed_login(
 ) -> None:
     # Caller must already hold the identifier's
     # transaction-scoped advisory lock.
+    #
+    # Two writes, one transaction. The counter row is what the
+    # limiter reads; the audit event is the forensic record an
+    # incident responder reads. Decision D-1 keeps both: dropping
+    # the audit event would delete the only durable evidence of a
+    # failed login.
+    record_attempt(
+        db,
+        scope=THROTTLE_SCOPE,
+        fingerprint=fingerprint,
+    )
+
     db.add(
         AuditEvent(
             organization_id=None,

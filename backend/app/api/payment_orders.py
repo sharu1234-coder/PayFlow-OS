@@ -43,6 +43,12 @@ from app.services.payment_orders import (
     PaymentOrderAccessDenied,
     PaymentOrderReferenceConflict,
 )
+from app.services.surface_throttle import (
+    RequestRateLimited,
+    RequestThrottleUnavailable,
+    enforce_order_create_limits,
+    enforce_session_read_limits,
+)
 
 
 router = APIRouter(
@@ -142,6 +148,20 @@ def create_payment_order_api(
             "payments.create",
         )
 
+        # Phase 7G.25, gap G29. The same throttle
+        # `create_order_api` enforces on the merchant API, keyed
+        # here by this signed-in user instead of an API
+        # credential. Before the idempotent replay lookup, so a
+        # replay consumes capacity -- see `create_order_api`'s own
+        # comment for why. One shared bucket per organization
+        # regardless of channel: order creation is a cost problem,
+        # not a money-moving one.
+        enforce_order_create_limits(
+            db,
+            organization_id=organization_id,
+            actor_subject=str(user.id),
+        )
+
         command = CreatePaymentCommand(
             organization_id=organization_id,
             order_reference=payload.merchant_order_reference,
@@ -194,7 +214,19 @@ def create_payment_order_api(
             detail="Idempotency result is not available",
         ) from None
 
-    except SQLAlchemyError:
+    except RequestRateLimited as limited:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many orders created just now",
+            headers={
+                "Retry-After": str(
+                    max(1, int(limited.retry_after_seconds))
+                )
+            },
+        ) from None
+
+    except (RequestThrottleUnavailable, SQLAlchemyError):
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -252,6 +284,15 @@ def get_payment_order_api(
             "payments.read",
         )
 
+        # Phase 7G.25, gap G29's "dashboard read protection" item.
+        # Shared with the dashboard's own reads and `payments.py`'s
+        # -- see `enforce_session_read_limits`.
+        enforce_session_read_limits(
+            db,
+            organization_id=organization_id,
+            actor_subject=str(user.id),
+        )
+
         # Both tenant ID and order ID are mandatory filters.
         # Never fetch an order by its UUID alone.
         order = db.scalar(
@@ -261,7 +302,19 @@ def get_payment_order_api(
             )
         )
 
-    except SQLAlchemyError:
+    except RequestRateLimited as limited:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests just now",
+            headers={
+                "Retry-After": str(
+                    max(1, int(limited.retry_after_seconds))
+                )
+            },
+        ) from None
+
+    except (RequestThrottleUnavailable, SQLAlchemyError):
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

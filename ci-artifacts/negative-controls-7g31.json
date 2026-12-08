@@ -1,0 +1,201 @@
+{
+ "controls": [
+  {
+   "control": "1. attestation refuses the protected port",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "2. attestation refuses a non-CI database name",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "3. attestation refuses a cluster the runner does not own",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "3b. a refused attestation publishes no approval",
+   "passed": true,
+   "detail": "approval file is empty"
+  },
+  {
+   "control": "4. the connection guard refuses an undeclared target",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "5. the privilege matrix detects a widened grant",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "5b. the matrix passes again after the revoke",
+   "passed": true,
+   "detail": "exit 0"
+  },
+  {
+   "control": "5c. the restored matrix equals the original",
+   "passed": true,
+   "detail": ""
+  },
+  {
+   "control": "6. f1a9d4e82c73_webhook_verifier_privileges.py refuses a missing role",
+   "passed": true,
+   "detail": "refused with the expected error"
+  },
+  {
+   "control": "6. b2d5c81f4a37_webhook_ingestor_privileges.py refuses a missing role",
+   "passed": true,
+   "detail": "refused with the expected error"
+  },
+  {
+   "control": "7a. the matrix detects a read granted to the ingestor on the audit trail",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "7b. the matrix detects a withheld audit column granted to the ingestor",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "7c. the matrix passes again after both revokes",
+   "passed": true,
+   "detail": "exit 0"
+  },
+  {
+   "control": "7d. the restored matrix equals the original",
+   "passed": true,
+   "detail": ""
+  },
+  {
+   "control": "8a. the matrix detects the wrapped data key granted to the merchant identity",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "8b. the matrix detects the ciphertext granted to the merchant identity",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "8c. the matrix detects a verifier able to write a credential",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "8d. the matrix detects the withheld column granted to the verifier",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "8e. the matrix passes again after all four revokes",
+   "passed": true,
+   "detail": "exit 0"
+  },
+  {
+   "control": "8f. the restored matrix equals the original",
+   "passed": true,
+   "detail": ""
+  },
+  {
+   "control": "9a. the matrix detects the reference write restored to the merchant identity",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "9b. the matrix detects a registry claim that could be re-pointed",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "9c. the matrix detects ownership evidence that could be erased",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "9d. the matrix detects a tenant able to activate its own provider",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "9e. the matrix passes again after all four revokes",
+   "passed": true,
+   "detail": "exit 0"
+  },
+  {
+   "control": "9f. the restored matrix equals the original",
+   "passed": true,
+   "detail": ""
+  },
+  {
+   "control": "10a. the matrix detects a checkout session whose life could be extended",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "10b. the matrix detects a checkout session that could be re-pointed at another order",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "10c. the matrix detects checkout evidence that could be erased",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "10d. the matrix detects the verifier identity reaching a merchant's checkout",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "10e. the matrix passes again after all four revokes",
+   "passed": true,
+   "detail": "exit 0"
+  },
+  {
+   "control": "10f. the restored matrix equals the original",
+   "passed": true,
+   "detail": ""
+  },
+  {
+   "control": "11a. the matrix detects a refund whose provider reference could be re-attributed",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "11b. the matrix detects a refund whose amount could be edited after the fact",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "11c. the matrix detects refund evidence that could be erased",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "11d. the matrix detects the verifier identity reaching a merchant's refunds",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "11e. the matrix detects a captured amount that could be raised to allow a larger refund",
+   "passed": true,
+   "detail": "refused with exit 1"
+  },
+  {
+   "control": "11f. the matrix passes again after all five revokes",
+   "passed": true,
+   "detail": "exit 0"
+  },
+  {
+   "control": "11g. the restored matrix equals the original",
+   "passed": true,
+   "detail": ""
+  }
+ ],
+ "verdict": "PASS",
+ "failed": []
+}

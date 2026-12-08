@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.payments.contracts import Money
 from app.services import payment_orders as service
+from app.services import payment_principals
 
 
 ACTOR = uuid.uuid4()
@@ -24,11 +25,25 @@ def db():
 
 @pytest.fixture
 def access(monkeypatch):
+    """Stand in for the membership query.
+
+    Phase 7G.16 moved authorization out of `payment_orders` and
+    into `payment_principals`, which is where the membership
+    query now lives, so that an API credential and a checkout
+    token can be authorized beside a merchant user. This fixture
+    patches the name in its new home.
+
+    Nothing about what is being tested changed: for a merchant
+    user the check is still an active membership in an active
+    organization whose role carries `payments.create`, and every
+    assertion in this file still asserts that.
+    """
+
     checker = Mock(
         return_value=(object(), "owner", object())
     )
     monkeypatch.setattr(
-        service,
+        payment_principals,
         "get_accessible_organization",
         checker,
     )
