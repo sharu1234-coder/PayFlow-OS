@@ -119,6 +119,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
+    env:
+      # Unique per run, known before the cluster starts -- declared
+      # here, rather than published later through $GITHUB_ENV, so
+      # every reference to it below resolves statically.
+      PAYFLOW_CI_DATABASE: payflow_ci_${{ github.run_id }}
+
     defaults:
       run:
         shell: bash
@@ -186,9 +192,6 @@ jobs:
 
           pg_ctl -D "${RUNNER_TEMP}/pgdata" \
             -l "${RUNNER_TEMP}/postgres.log" -w start
-
-          echo "PAYFLOW_CI_DATABASE=payflow_ci_${GITHUB_RUN_ID}" \
-            >> "$GITHUB_ENV"
 
       # Creates the four operator-managed roles the privilege
       # migrations require, with the reviewed attributes and
